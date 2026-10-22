@@ -1,16 +1,44 @@
-use shakmaty::{Board, Chess, Color, Move, Piece, Position, Role};
+//! Chess engine used by RustChessMove.
+//!
+//! Features:
+//! * negamax alpha-beta with principal variation search (PVS)
+//! * iterative deepening with a hard time limit and an external stop flag
+//! * shared lock-free transposition table (Zobrist hashing, incremental)
+//! * Lazy SMP: several threads search the same tree and share the table
+//! * quiescence search, check extensions
+//! * move ordering: TT move, MVV-LVA, killer moves, history heuristic
+//! * pruning: null move, reverse futility, futility, late move pruning,
+//!   late move reductions, internal iterative reduction
+//! * tapered evaluation (middlegame/endgame) with piece-square tables,
+//!   bishop pair, pawn structure, passed pawns and rook files
+//! * draw detection: repetition inside the search path, 50-move rule and
+//!   insufficient material
+
+use shakmaty::zobrist::{Zobrist64, ZobristValue};
+use shakmaty::{Board, Chess, Color, EnPassantMode, Move, Piece, Position, Role, Square};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Piece values for static evaluation (in centipawns)
-const PAWN_VALUE: i32 = 100;
-const KNIGHT_VALUE: i32 = 320;
-const BISHOP_VALUE: i32 = 330;
-const ROOK_VALUE: i32 = 500;
-const QUEEN_VALUE: i32 = 900;
-const KING_VALUE: i32 = 20000;
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
 
-/// Piece-Square Tables (from White's perspective, A1 is index 0 or board rank 1, file A)
-/// Flipped for Black.
+const MAX_PLY: usize = 128;
+const MAX_DEPTH: i32 = 64;
+const INF: i32 = 32_000;
+/// Score of a checkmate at ply 0. A mate at ply `p` scores `MATE - p`.
+pub const MATE: i32 = 30_000;
+const MATE_BOUND: i32 = MATE - MAX_PLY as i32;
+
+const EP_MODE: EnPassantMode = EnPassantMode::Legal;
+
+// ---------------------------------------------------------------------------
+// Evaluation tables
+// ---------------------------------------------------------------------------
+
+/// Piece-Square Tables written from White's point of view with rank 8 in the
+/// first row (the way chess diagrams are drawn). See `pst_index`.
 #[rustfmt::skip]
 const PAWN_PST: [i32; 64] = [
      0,  0,  0,  0,  0,  0,  0,  0,
@@ -72,7 +100,7 @@ const QUEEN_PST: [i32; 64] = [
 ];
 
 #[rustfmt::skip]
-const KING_MIDGAME_PST: [i32; 64] = [
+const KING_MG_PST: [i32; 64] = [
     -30,-40,-40,-50,-50,-40,-40,-30,
     -30,-40,-40,-50,-50,-40,-40,-30,
     -30,-40,-40,-50,-50,-40,-40,-30,
@@ -82,6 +110,139 @@ const KING_MIDGAME_PST: [i32; 64] = [
      20, 20,  0,  0,  0,  0, 20, 20,
      20, 30, 10,  0,  0, 10, 30, 20,
 ];
+
+#[rustfmt::skip]
+const KING_EG_PST: [i32; 64] = [
+    -50,-40,-30,-20,-20,-30,-40,-50,
+    -30,-20,-10,  0,  0,-10,-20,-30,
+    -30,-10, 20, 30, 30, 20,-10,-30,
+    -30,-10, 30, 40, 40, 30,-10,-30,
+    -30,-10, 30, 40, 40, 30,-10,-30,
+    -30,-10, 20, 30, 30, 20,-10,-30,
+    -30,-30,  0,  0,  0,  0,-30,-30,
+    -50,-30,-30,-30,-30,-30,-30,-50,
+];
+
+/// Indexed by `role_index` (Pawn, Knight, Bishop, Rook, Queen, King).
+const MG_PST: [&[i32; 64]; 6] = [
+    &PAWN_PST,
+    &KNIGHT_PST,
+    &BISHOP_PST,
+    &ROOK_PST,
+    &QUEEN_PST,
+    &KING_MG_PST,
+];
+const EG_PST: [&[i32; 64]; 6] = [
+    &PAWN_PST,
+    &KNIGHT_PST,
+    &BISHOP_PST,
+    &ROOK_PST,
+    &QUEEN_PST,
+    &KING_EG_PST,
+];
+
+/// Material values in centipawns (middlegame / endgame).
+const MG_VALUE: [i32; 6] = [100, 320, 330, 500, 900, 0];
+const EG_VALUE: [i32; 6] = [115, 310, 325, 520, 940, 0];
+/// Game phase weight of each piece (24 = full material).
+const PHASE_WEIGHT: [i32; 6] = [0, 1, 1, 2, 4, 0];
+const TOTAL_PHASE: i32 = 24;
+
+/// Bonus for a passed pawn, indexed by the rank from the pawn owner's side.
+const PASSED_MG: [i32; 8] = [0, 5, 10, 20, 35, 60, 100, 0];
+const PASSED_EG: [i32; 8] = [0, 10, 20, 40, 70, 120, 200, 0];
+
+const BISHOP_PAIR_MG: i32 = 30;
+const BISHOP_PAIR_EG: i32 = 45;
+const DOUBLED_PAWN: (i32, i32) = (12, 20);
+const ISOLATED_PAWN: (i32, i32) = (12, 18);
+const ROOK_OPEN_FILE: i32 = 20;
+const ROOK_SEMI_OPEN_FILE: i32 = 10;
+const TEMPO_BONUS: i32 = 10;
+
+const FILE_MASKS: [u64; 8] = {
+    let mut masks = [0u64; 8];
+    let mut f = 0;
+    while f < 8 {
+        let mut r = 0;
+        while r < 8 {
+            masks[f] |= 1u64 << (r * 8 + f);
+            r += 1;
+        }
+        f += 1;
+    }
+    masks
+};
+
+const ADJACENT_FILE_MASKS: [u64; 8] = {
+    let mut masks = [0u64; 8];
+    let mut f = 0;
+    while f < 8 {
+        if f > 0 {
+            masks[f] |= FILE_MASKS[f - 1];
+        }
+        if f < 7 {
+            masks[f] |= FILE_MASKS[f + 1];
+        }
+        f += 1;
+    }
+    masks
+};
+
+/// `PASSED_MASKS[color][square]`: squares in front of a pawn (own file and the
+/// two adjacent files) that must not contain an enemy pawn for it to be passed.
+const PASSED_MASKS: [[u64; 64]; 2] = {
+    let mut masks = [[0u64; 64]; 2];
+    let mut sq = 0;
+    while sq < 64 {
+        let file = sq % 8;
+        let rank = sq / 8;
+        let file_span = FILE_MASKS[file] | ADJACENT_FILE_MASKS[file];
+        let mut front_white = 0u64;
+        let mut r = rank + 1;
+        while r < 8 {
+            front_white |= 0xFFu64 << (r * 8);
+            r += 1;
+        }
+        let mut front_black = 0u64;
+        let mut r = 0;
+        while r < rank {
+            front_black |= 0xFFu64 << (r * 8);
+            r += 1;
+        }
+        masks[0][sq] = file_span & front_white;
+        masks[1][sq] = file_span & front_black;
+        sq += 1;
+    }
+    masks
+};
+
+const ROLES: [Role; 6] = [
+    Role::Pawn,
+    Role::Knight,
+    Role::Bishop,
+    Role::Rook,
+    Role::Queen,
+    Role::King,
+];
+
+#[inline]
+fn role_index(role: Role) -> usize {
+    role as usize - 1
+}
+
+/// Index into a rank-8-first table for a piece of `color` standing on `sq`.
+#[inline]
+fn pst_index(sq: Square, color: Color) -> usize {
+    match color {
+        Color::White => sq as usize ^ 56,
+        Color::Black => sq as usize,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation helpers used by the UI
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PositionValidationError {
@@ -103,252 +264,1093 @@ impl std::fmt::Display for PositionValidationError {
             Self::MissingBlackKing => write!(f, "Position must have exactly 1 Black King!"),
             Self::MultipleWhiteKings => write!(f, "Multiple White Kings on board!"),
             Self::MultipleBlackKings => write!(f, "Multiple Black Kings on board!"),
-            Self::TooManyPawns(c) => write!(f, "Too many pawns from palette for {:?}", c),
-            Self::TooManyQueens(c) => write!(f, "Too many queens from palette for {:?}", c),
-            Self::TooManyRooks(c) => write!(f, "Too many rooks from palette for {:?}", c),
-            Self::TooManyKnights(c) => write!(f, "Too many knights from palette for {:?}", c),
-            Self::TooManyBishops(c) => write!(f, "Too many bishops from palette for {:?}", c),
+            Self::TooManyPawns(c) => write!(f, "Too many pawns from palette for {c:?}"),
+            Self::TooManyQueens(c) => write!(f, "Too many queens from palette for {c:?}"),
+            Self::TooManyRooks(c) => write!(f, "Too many rooks from palette for {c:?}"),
+            Self::TooManyKnights(c) => write!(f, "Too many knights from palette for {c:?}"),
+            Self::TooManyBishops(c) => write!(f, "Too many bishops from palette for {c:?}"),
         }
     }
 }
 
 /// Validation for position kings count
 pub fn validate_kings(board: &Board) -> Result<(), PositionValidationError> {
-    let mut white_kings = 0u8;
-    let mut black_kings = 0u8;
+    let white_kings = board
+        .by_piece(Piece { color: Color::White, role: Role::King })
+        .count();
+    let black_kings = board
+        .by_piece(Piece { color: Color::Black, role: Role::King })
+        .count();
 
-    for (_sq, piece) in board.iter() {
-        if piece.role == Role::King {
-            match piece.color {
-                Color::White => white_kings += 1,
-                Color::Black => black_kings += 1,
-            }
-        }
+    match (white_kings, black_kings) {
+        (0, _) => Err(PositionValidationError::MissingWhiteKing),
+        (2.., _) => Err(PositionValidationError::MultipleWhiteKings),
+        (_, 0) => Err(PositionValidationError::MissingBlackKing),
+        (_, 2..) => Err(PositionValidationError::MultipleBlackKings),
+        _ => Ok(()),
     }
-
-    if white_kings == 0 {
-        return Err(PositionValidationError::MissingWhiteKing);
-    }
-    if white_kings > 1 {
-        return Err(PositionValidationError::MultipleWhiteKings);
-    }
-    if black_kings == 0 {
-        return Err(PositionValidationError::MissingBlackKing);
-    }
-    if black_kings > 1 {
-        return Err(PositionValidationError::MultipleBlackKings);
-    }
-
-    Ok(())
 }
 
 /// Check whether placing a piece from the palette exceeds manual placement limits
-pub fn can_place_from_palette(board: &Board, piece_to_place: Piece) -> Result<(), PositionValidationError> {
-    let mut count = 0u8;
-    for (_sq, piece) in board.iter() {
-        if piece == piece_to_place {
-            count += 1;
-        }
-    }
+pub fn can_place_from_palette(
+    board: &Board,
+    piece_to_place: Piece,
+) -> Result<(), PositionValidationError> {
+    let count = board.by_piece(piece_to_place).count();
 
     let max_allowed = match piece_to_place.role {
-        Role::King => 1,
-        Role::Queen => 1,
-        Role::Rook => 2,
-        Role::Bishop => 2,
-        Role::Knight => 2,
+        Role::King | Role::Queen => 1,
+        Role::Rook | Role::Bishop | Role::Knight => 2,
         Role::Pawn => 8,
     };
 
-    if count >= max_allowed {
-        match piece_to_place.role {
-            Role::Pawn => Err(PositionValidationError::TooManyPawns(piece_to_place.color)),
-            Role::Queen => Err(PositionValidationError::TooManyQueens(piece_to_place.color)),
-            Role::Rook => Err(PositionValidationError::TooManyRooks(piece_to_place.color)),
-            Role::Knight => Err(PositionValidationError::TooManyKnights(piece_to_place.color)),
-            Role::Bishop => Err(PositionValidationError::TooManyBishops(piece_to_place.color)),
-            Role::King => {
-                if piece_to_place.color == Color::White {
-                    Err(PositionValidationError::MultipleWhiteKings)
-                } else {
-                    Err(PositionValidationError::MultipleBlackKings)
+    if count < max_allowed {
+        return Ok(());
+    }
+
+    let color = piece_to_place.color;
+    Err(match piece_to_place.role {
+        Role::Pawn => PositionValidationError::TooManyPawns(color),
+        Role::Queen => PositionValidationError::TooManyQueens(color),
+        Role::Rook => PositionValidationError::TooManyRooks(color),
+        Role::Knight => PositionValidationError::TooManyKnights(color),
+        Role::Bishop => PositionValidationError::TooManyBishops(color),
+        Role::King if color == Color::White => PositionValidationError::MultipleWhiteKings,
+        Role::King => PositionValidationError::MultipleBlackKings,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Static evaluation
+// ---------------------------------------------------------------------------
+
+/// Evaluation of the board from White's point of view (centipawns), without
+/// the side-to-move bonus.
+pub fn evaluate_board_white(board: &Board) -> i32 {
+    let mut mg = 0;
+    let mut eg = 0;
+    let mut phase = 0;
+
+    let pawns = [
+        u64::from(board.by_piece(Piece { color: Color::White, role: Role::Pawn })),
+        u64::from(board.by_piece(Piece { color: Color::Black, role: Role::Pawn })),
+    ];
+
+    for color in Color::ALL {
+        let (sign, ci) = match color {
+            Color::White => (1, 0),
+            Color::Black => (-1, 1),
+        };
+        let own_pawns = pawns[ci];
+        let enemy_pawns = pawns[1 - ci];
+
+        let mut side_mg = 0;
+        let mut side_eg = 0;
+
+        for role in ROLES {
+            let ri = role_index(role);
+            let bb = board.by_piece(Piece { color, role });
+            let count = bb.count() as i32;
+            phase += PHASE_WEIGHT[ri] * count;
+
+            for sq in bb {
+                let idx = pst_index(sq, color);
+                side_mg += MG_VALUE[ri] + MG_PST[ri][idx];
+                side_eg += EG_VALUE[ri] + EG_PST[ri][idx];
+
+                match role {
+                    Role::Pawn => {
+                        let rank = sq as usize / 8;
+                        let rel_rank = if color == Color::White { rank } else { 7 - rank };
+                        if PASSED_MASKS[ci][sq as usize] & enemy_pawns == 0 {
+                            side_mg += PASSED_MG[rel_rank];
+                            side_eg += PASSED_EG[rel_rank];
+                        }
+                    }
+                    Role::Rook => {
+                        let file_mask = FILE_MASKS[sq as usize % 8];
+                        if own_pawns & file_mask == 0 {
+                            let bonus = if enemy_pawns & file_mask == 0 {
+                                ROOK_OPEN_FILE
+                            } else {
+                                ROOK_SEMI_OPEN_FILE
+                            };
+                            side_mg += bonus;
+                            side_eg += bonus;
+                        }
+                    }
+                    _ => {}
                 }
             }
+
+            if role == Role::Bishop && count >= 2 {
+                side_mg += BISHOP_PAIR_MG;
+                side_eg += BISHOP_PAIR_EG;
+            }
         }
-    } else {
-        Ok(())
+
+        // Pawn structure: doubled and isolated pawns
+        for file in 0..8 {
+            let on_file = (own_pawns & FILE_MASKS[file]).count_ones() as i32;
+            if on_file == 0 {
+                continue;
+            }
+            if on_file > 1 {
+                side_mg -= DOUBLED_PAWN.0 * (on_file - 1);
+                side_eg -= DOUBLED_PAWN.1 * (on_file - 1);
+            }
+            if own_pawns & ADJACENT_FILE_MASKS[file] == 0 {
+                side_mg -= ISOLATED_PAWN.0 * on_file;
+                side_eg -= ISOLATED_PAWN.1 * on_file;
+            }
+        }
+
+        mg += sign * side_mg;
+        eg += sign * side_eg;
     }
+
+    let phase = phase.min(TOTAL_PHASE);
+    (mg * phase + eg * (TOTAL_PHASE - phase)) / TOTAL_PHASE
 }
 
 /// Evaluates position relative to side to move
 pub fn evaluate_position(pos: &Chess) -> i32 {
-    let board = pos.board();
-    let turn = pos.turn();
+    let white_score = evaluate_board_white(pos.board());
+    let relative = if pos.turn() == Color::White { white_score } else { -white_score };
+    relative + TEMPO_BONUS
+}
 
-    let mut score = 0;
+// ---------------------------------------------------------------------------
+// Move encoding and hashing helpers
+// ---------------------------------------------------------------------------
 
-    for (sq, piece) in board.iter() {
-        let piece_val = match piece.role {
-            Role::Pawn => PAWN_VALUE,
-            Role::Knight => KNIGHT_VALUE,
-            Role::Bishop => BISHOP_VALUE,
-            Role::Rook => ROOK_VALUE,
-            Role::Queen => QUEEN_VALUE,
-            Role::King => KING_VALUE,
-        };
+/// Compact 16-bit move representation: from | to << 6 | promotion << 12.
+/// `0` means "no move" (a1a1 is never legal).
+#[inline]
+fn encode_move(m: Move) -> u16 {
+    let from = m.from().map_or(0, |s| s as u16);
+    let to = m.to() as u16;
+    let promo = m.promotion().map_or(0, |r| r as u16);
+    from | (to << 6) | (promo << 12)
+}
 
-        let sq_idx = sq as usize;
-        let pst_idx = if piece.color == Color::White {
-            sq_idx
-        } else {
-            sq_idx ^ 56 // Flip rank for Black
-        };
+#[inline]
+fn hash_position(pos: &Chess) -> u64 {
+    pos.zobrist_hash::<Zobrist64>(EP_MODE).0
+}
 
-        let pst_val = match piece.role {
-            Role::Pawn => PAWN_PST[pst_idx],
-            Role::Knight => KNIGHT_PST[pst_idx],
-            Role::Bishop => BISHOP_PST[pst_idx],
-            Role::Rook => ROOK_PST[pst_idx],
-            Role::Queen => QUEEN_PST[pst_idx],
-            Role::King => KING_MIDGAME_PST[pst_idx],
-        };
-
-        let total_val = piece_val + pst_val;
-
-        if piece.color == Color::White {
-            score += total_val;
-        } else {
-            score -= total_val;
-        }
-    }
-
-    if turn == Color::White {
-        score
-    } else {
-        -score
+#[inline]
+fn hash_after(parent: &Chess, parent_hash: u64, m: Move, child: &Chess) -> u64 {
+    match parent.update_zobrist_hash::<Zobrist64>(Zobrist64(parent_hash), m, EP_MODE) {
+        Some(h) => h.0,
+        None => hash_position(child),
     }
 }
 
-pub struct ChessEngine {
-    max_think_time: Duration,
-    nodes_visited: u64,
+// ---------------------------------------------------------------------------
+// Transposition table (lock-free, shareable between threads)
+// ---------------------------------------------------------------------------
+
+const BOUND_EXACT: u8 = 0;
+const BOUND_LOWER: u8 = 1;
+const BOUND_UPPER: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct TtEntry {
+    mv: u16,
+    score: i32,
+    depth: i32,
+    bound: u8,
 }
 
-impl ChessEngine {
-    pub fn new(think_time_secs: u64) -> Self {
-        Self {
-            max_think_time: Duration::from_secs(think_time_secs),
-            nodes_visited: 0,
-        }
+struct TtSlot {
+    /// `hash ^ data`, so that torn reads from concurrent writers are detected.
+    key: AtomicU64,
+    data: AtomicU64,
+}
+
+/// Shared transposition table. Safe to use from many threads at once.
+pub struct Tt {
+    slots: Vec<TtSlot>,
+    mask: usize,
+    age: AtomicU8,
+}
+
+impl Tt {
+    /// Creates a table of roughly `megabytes` MiB (rounded down to a power of two).
+    pub fn new(megabytes: usize) -> Self {
+        let slot_size = std::mem::size_of::<TtSlot>();
+        let wanted = ((megabytes.max(1) * 1024 * 1024) / slot_size).max(1024);
+        let len = if wanted.is_power_of_two() {
+            wanted
+        } else {
+            wanted.next_power_of_two() / 2
+        };
+        let slots = std::iter::repeat_with(|| TtSlot {
+            key: AtomicU64::new(0),
+            data: AtomicU64::new(0),
+        })
+        .take(len)
+        .collect();
+        Self { slots, mask: len - 1, age: AtomicU8::new(0) }
     }
 
-    /// Search best move using iterative deepening alpha-beta pruning
-    pub fn search_best_move(&mut self, pos: &Chess) -> Option<Move> {
-        let legal_moves = pos.legal_moves();
-        if legal_moves.is_empty() {
+    /// Call once at the start of every new search.
+    pub fn new_search(&self) {
+        self.age.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn probe(&self, hash: u64) -> Option<TtEntry> {
+        let slot = &self.slots[hash as usize & self.mask];
+        let data = slot.data.load(Ordering::Relaxed);
+        let key = slot.key.load(Ordering::Relaxed);
+        if data == 0 || key ^ data != hash {
             return None;
         }
-        if legal_moves.len() == 1 {
-            return Some(legal_moves[0].clone());
+        Some(TtEntry {
+            mv: (data & 0xFFFF) as u16,
+            score: ((data >> 16) & 0xFFFF) as u16 as i16 as i32,
+            depth: ((data >> 32) & 0xFF) as i32,
+            bound: ((data >> 40) & 0x3) as u8,
+        })
+    }
+
+    #[inline]
+    fn store(&self, hash: u64, mv: u16, score: i32, depth: i32, bound: u8) {
+        let slot = &self.slots[hash as usize & self.mask];
+        let age = self.age.load(Ordering::Relaxed);
+
+        let old_data = slot.data.load(Ordering::Relaxed);
+        let mut mv = mv;
+        if old_data != 0 {
+            let old_key = slot.key.load(Ordering::Relaxed);
+            let same_position = old_key ^ old_data == hash;
+            let old_age = ((old_data >> 48) & 0x7FFF) as u8;
+            let old_depth = ((old_data >> 32) & 0xFF) as i32;
+            // Keep a clearly deeper entry of the current search for another position.
+            if !same_position && old_age == age && old_depth > depth + 2 {
+                return;
+            }
+            // An existing move for the same position is better than no move.
+            if same_position && mv == 0 {
+                mv = (old_data & 0xFFFF) as u16;
+            }
         }
 
-        let start_time = Instant::now();
-        let mut best_move = legal_moves[0].clone();
-        self.nodes_visited = 0;
+        let data = u64::from(mv)
+            | (u64::from(score as i16 as u16) << 16)
+            | ((depth.clamp(0, 255) as u64) << 32)
+            | (u64::from(bound & 0x3) << 40)
+            | (u64::from(age) << 48)
+            | (1u64 << 63); // never zero, even for an all-zero payload
+        slot.data.store(data, Ordering::Relaxed);
+        slot.key.store(hash ^ data, Ordering::Relaxed);
+    }
+}
 
-        // Iterative deepening from depth 1 to 64
-        for depth in 1..=64 {
-            if start_time.elapsed() >= self.max_think_time {
-                break;
+#[inline]
+fn score_to_tt(score: i32, ply: usize) -> i32 {
+    if score >= MATE_BOUND {
+        score + ply as i32
+    } else if score <= -MATE_BOUND {
+        score - ply as i32
+    } else {
+        score
+    }
+}
+
+#[inline]
+fn score_from_tt(score: i32, ply: usize) -> i32 {
+    if score >= MATE_BOUND {
+        score - ply as i32
+    } else if score <= -MATE_BOUND {
+        score + ply as i32
+    } else {
+        score
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------
+
+const SCORE_TT_MOVE: i32 = 1 << 26;
+const SCORE_CAPTURE: i32 = 1 << 22;
+const SCORE_KILLER_1: i32 = 1 << 21;
+const SCORE_KILLER_2: i32 = (1 << 21) - 1;
+const HISTORY_MAX: i32 = 16_384;
+
+/// Result of a search.
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    pub best_move: Option<Move>,
+    /// Score in centipawns from the point of view of the side to move.
+    /// Values with absolute value >= `MATE - 128` denote forced mates.
+    pub score: i32,
+    pub depth: u32,
+    pub nodes: u64,
+    pub elapsed: Duration,
+    pub pv: Vec<Move>,
+}
+
+impl SearchResult {
+    fn empty() -> Self {
+        Self {
+            best_move: None,
+            score: 0,
+            depth: 0,
+            nodes: 0,
+            elapsed: Duration::ZERO,
+            pv: Vec::new(),
+        }
+    }
+
+    /// Mate distance in moves if the score is a forced mate
+    /// (positive: side to move mates, negative: side to move gets mated).
+    pub fn mate_in(&self) -> Option<i32> {
+        if self.score >= MATE_BOUND {
+            Some((MATE - self.score + 1) / 2)
+        } else if self.score <= -MATE_BOUND {
+            Some(-((MATE + self.score + 1) / 2))
+        } else {
+            None
+        }
+    }
+}
+
+struct SharedSearch<'a> {
+    tt: &'a Tt,
+    stop: &'a AtomicBool,
+    deadline: Instant,
+    total_nodes: AtomicU64,
+}
+
+struct Searcher<'a> {
+    shared: &'a SharedSearch<'a>,
+    thread_id: usize,
+    nodes: u64,
+    stopped: bool,
+    killers: [[u16; 2]; MAX_PLY],
+    /// history[color][from][to]
+    history: Vec<i32>,
+    /// Zobrist hashes of the positions on the current search path.
+    path: Vec<u64>,
+    lmr: [[i32; 64]; 64],
+}
+
+impl<'a> Searcher<'a> {
+    fn new(shared: &'a SharedSearch<'a>, thread_id: usize) -> Self {
+        let mut lmr = [[0i32; 64]; 64];
+        for (d, row) in lmr.iter_mut().enumerate().skip(1) {
+            for (m, cell) in row.iter_mut().enumerate().skip(1) {
+                *cell = (0.75 + (d as f64).ln() * (m as f64).ln() / 2.25) as i32;
+            }
+        }
+        Self {
+            shared,
+            thread_id,
+            nodes: 0,
+            stopped: false,
+            killers: [[0; 2]; MAX_PLY],
+            history: vec![0; 2 * 64 * 64],
+            path: Vec::with_capacity(MAX_PLY + 8),
+            lmr,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self) {
+        self.nodes += 1;
+        if self.nodes & 2047 == 0
+            && (self.shared.stop.load(Ordering::Relaxed)
+                || Instant::now() >= self.shared.deadline)
+        {
+            self.shared.stop.store(true, Ordering::Relaxed);
+            self.stopped = true;
+        }
+    }
+
+    #[inline]
+    fn history_index(color: Color, m: Move) -> usize {
+        let from = m.from().map_or(0, |s| s as usize);
+        (color as usize) * 4096 + from * 64 + m.to() as usize
+    }
+
+    fn update_history(&mut self, color: Color, m: Move, bonus: i32) {
+        let entry = &mut self.history[Self::history_index(color, m)];
+        *entry += bonus - *entry * bonus.abs() / HISTORY_MAX;
+    }
+
+    /// Ordering score of a move (higher is searched first).
+    #[inline]
+    fn score_move(&self, pos: &Chess, m: Move, tt_move: u16, ply: usize) -> i32 {
+        let code = encode_move(m);
+        if code == tt_move {
+            return SCORE_TT_MOVE;
+        }
+        if m.is_capture() || m.is_promotion() {
+            let victim = m.capture().map_or(0, |r| MG_VALUE[role_index(r)]);
+            let promo = m.promotion().map_or(0, |r| MG_VALUE[role_index(r)]);
+            let attacker = role_index(m.role()) as i32;
+            return SCORE_CAPTURE + (victim + promo) * 16 - attacker;
+        }
+        if ply < MAX_PLY {
+            if self.killers[ply][0] == code {
+                return SCORE_KILLER_1;
+            }
+            if self.killers[ply][1] == code {
+                return SCORE_KILLER_2;
+            }
+        }
+        self.history[Self::history_index(pos.turn(), m)]
+    }
+
+    fn has_non_pawn_material(pos: &Chess) -> bool {
+        let board = pos.board();
+        let ours = board.by_color(pos.turn());
+        let non_pawn = board.knights() | board.bishops() | board.rooks_and_queens();
+        (ours & non_pawn).any()
+    }
+
+    fn is_repetition(&self, hash: u64, halfmoves: u32) -> bool {
+        let n = self.path.len();
+        if n < 3 {
+            return false;
+        }
+        let limit = (halfmoves as usize).min(n - 1);
+        let mut k = 2;
+        while k <= limit {
+            if self.path[n - 1 - k] == hash {
+                return true;
+            }
+            k += 2;
+        }
+        false
+    }
+
+    fn qsearch(&mut self, pos: &Chess, mut alpha: i32, beta: i32, ply: usize) -> i32 {
+        if self.stopped {
+            return 0;
+        }
+        self.tick();
+        if self.stopped {
+            return 0;
+        }
+
+        let in_check = pos.is_check();
+        let mut best;
+        let stand_pat;
+
+        if in_check {
+            stand_pat = -INF;
+            best = -INF;
+        } else {
+            stand_pat = evaluate_position(pos);
+            if ply >= MAX_PLY - 1 || stand_pat >= beta {
+                return stand_pat;
+            }
+            if stand_pat > alpha {
+                alpha = stand_pat;
+            }
+            best = stand_pat;
+        }
+
+        let mut moves = pos.legal_moves();
+        if in_check && moves.is_empty() {
+            return -(MATE - ply as i32);
+        }
+        if ply >= MAX_PLY - 1 {
+            return evaluate_position(pos);
+        }
+
+        let mut scores = [0i32; 256];
+        let mut count = 0;
+        for i in 0..moves.len() {
+            let m = moves[i];
+            if in_check || m.is_capture() || m.is_promotion() {
+                moves.swap(count, i);
+                scores[count] = self.score_move(pos, m, 0, MAX_PLY);
+                count += 1;
+            }
+        }
+
+        for i in 0..count {
+            // selection sort step
+            let mut best_idx = i;
+            for j in i + 1..count {
+                if scores[j] > scores[best_idx] {
+                    best_idx = j;
+                }
+            }
+            moves.swap(i, best_idx);
+            scores.swap(i, best_idx);
+            let m = moves[i];
+
+            if !in_check {
+                // Delta pruning
+                let gain = m.capture().map_or(0, |r| MG_VALUE[role_index(r)])
+                    + m.promotion().map_or(0, |r| MG_VALUE[role_index(r)] - MG_VALUE[0]);
+                if stand_pat + gain + 200 < alpha {
+                    continue;
+                }
             }
 
-            let mut current_best = best_move.clone();
-            let mut alpha = -100_000;
-            let beta = 100_000;
-
-            let mut ordered_moves = legal_moves.clone();
-            // Move ordering: put previous iteration's best move first
-            if let Some(pos_idx) = ordered_moves.iter().position(|m| m == &best_move) {
-                ordered_moves.swap(0, pos_idx);
+            let mut child = pos.clone();
+            child.play_unchecked(m);
+            let score = -self.qsearch(&child, -beta, -alpha, ply + 1);
+            if self.stopped {
+                return 0;
             }
 
-            let mut found_move = false;
+            if score > best {
+                best = score;
+                if score > alpha {
+                    alpha = score;
+                    if alpha >= beta {
+                        break;
+                    }
+                }
+            }
+        }
 
-            for m in ordered_moves {
-                let next_pos = pos.clone().play(&m).unwrap();
-                let score = -self.alpha_beta(&next_pos, depth - 1, -beta, -alpha, start_time);
+        best
+    }
 
-                if start_time.elapsed() >= self.max_think_time {
+    #[allow(clippy::too_many_arguments)]
+    fn search(
+        &mut self,
+        pos: &Chess,
+        hash: u64,
+        mut depth: i32,
+        mut alpha: i32,
+        mut beta: i32,
+        ply: usize,
+        allow_null: bool,
+    ) -> i32 {
+        if self.stopped {
+            return 0;
+        }
+        self.tick();
+        if self.stopped {
+            return 0;
+        }
+
+        let is_pv = beta - alpha > 1;
+
+        if ply > 0 {
+            if self.is_repetition(hash, pos.halfmoves()) || pos.is_insufficient_material() {
+                return 0;
+            }
+            // Mate distance pruning
+            alpha = alpha.max(-(MATE - ply as i32));
+            beta = beta.min(MATE - ply as i32 - 1);
+            if alpha >= beta {
+                return alpha;
+            }
+        }
+
+        if ply >= MAX_PLY - 1 {
+            return evaluate_position(pos);
+        }
+
+        let in_check = pos.is_check();
+        if in_check {
+            depth += 1; // check extension
+        }
+        if depth <= 0 {
+            return self.qsearch(pos, alpha, beta, ply);
+        }
+
+        // Transposition table probe
+        let mut tt_move = 0u16;
+        if let Some(e) = self.shared.tt.probe(hash) {
+            tt_move = e.mv;
+            if ply > 0 && !is_pv && e.depth >= depth {
+                let s = score_from_tt(e.score, ply);
+                match e.bound {
+                    BOUND_EXACT => return s,
+                    BOUND_LOWER if s >= beta => return s,
+                    BOUND_UPPER if s <= alpha => return s,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut moves = pos.legal_moves();
+        if moves.is_empty() {
+            return if in_check { -(MATE - ply as i32) } else { 0 };
+        }
+        if pos.halfmoves() >= 100 {
+            return 0;
+        }
+
+        let static_eval = if in_check { -INF } else { evaluate_position(pos) };
+
+        if !is_pv && !in_check && beta.abs() < MATE_BOUND {
+            // Reverse futility pruning
+            if depth <= 4 && static_eval - 90 * depth >= beta {
+                return static_eval - 90 * depth;
+            }
+
+            // Null move pruning
+            if allow_null
+                && depth >= 3
+                && static_eval >= beta
+                && Self::has_non_pawn_material(pos)
+                && let Ok(null_pos) = pos.clone().swap_turn()
+            {
+                let mut null_hash = hash ^ Zobrist64::zobrist_for_white_turn().0;
+                if let Some(ep) = pos.ep_square(EP_MODE) {
+                    null_hash ^= Zobrist64::zobrist_for_en_passant_file(ep.file()).0;
+                }
+                let reduction = 2 + depth / 4;
+                self.path.push(null_hash);
+                let score = -self.search(
+                    &null_pos,
+                    null_hash,
+                    depth - 1 - reduction,
+                    -beta,
+                    -beta + 1,
+                    ply + 1,
+                    false,
+                );
+                self.path.pop();
+                if self.stopped {
+                    return 0;
+                }
+                if score >= beta {
+                    return if score >= MATE_BOUND { beta } else { score };
+                }
+            }
+        }
+
+        // Internal iterative reduction
+        if tt_move == 0 && depth >= 5 {
+            depth -= 1;
+        }
+
+        // Order moves
+        let n = moves.len();
+        let mut scores = [0i32; 256];
+        for i in 0..n {
+            scores[i] = self.score_move(pos, moves[i], tt_move, ply);
+        }
+
+        let orig_alpha = alpha;
+        let mut best = -INF;
+        let mut best_move = 0u16;
+        let mut searched = 0usize;
+        let mut quiets_tried = [moves[0]; 32];
+        let mut quiet_count = 0usize;
+        let color = pos.turn();
+
+        for i in 0..n {
+            let mut best_idx = i;
+            for j in i + 1..n {
+                if scores[j] > scores[best_idx] {
+                    best_idx = j;
+                }
+            }
+            moves.swap(i, best_idx);
+            scores.swap(i, best_idx);
+            let m = moves[i];
+
+            let is_quiet = !m.is_capture() && !m.is_promotion();
+
+            let mut child = pos.clone();
+            child.play_unchecked(m);
+            let gives_check = child.is_check();
+
+            if !is_pv && !in_check && !gives_check && is_quiet && searched > 0 && best > -MATE_BOUND
+            {
+                // Late move pruning
+                if depth <= 3 && searched as i32 > 6 + 4 * depth * depth {
+                    continue;
+                }
+                // Futility pruning
+                if depth <= 3 && static_eval + 100 + 120 * depth <= alpha {
+                    continue;
+                }
+            }
+
+            let child_hash = hash_after(pos, hash, m, &child);
+            self.path.push(child_hash);
+
+            let new_depth = depth - 1;
+            let score;
+            if searched == 0 {
+                score = -self.search(&child, child_hash, new_depth, -beta, -alpha, ply + 1, true);
+            } else {
+                let mut reduction = 0;
+                if depth >= 3 && is_quiet && !in_check && !gives_check && searched >= 3 {
+                    reduction = self.lmr[(depth as usize).min(63)][searched.min(63)];
+                    if is_pv {
+                        reduction -= 1;
+                    }
+                    reduction = reduction.clamp(0, new_depth - 1);
+                }
+                let mut s = -self.search(
+                    &child,
+                    child_hash,
+                    new_depth - reduction,
+                    -alpha - 1,
+                    -alpha,
+                    ply + 1,
+                    true,
+                );
+                if s > alpha && reduction > 0 {
+                    s = -self.search(&child, child_hash, new_depth, -alpha - 1, -alpha, ply + 1, true);
+                }
+                if s > alpha && s < beta {
+                    s = -self.search(&child, child_hash, new_depth, -beta, -alpha, ply + 1, true);
+                }
+                score = s;
+            }
+
+            self.path.pop();
+            if self.stopped {
+                return 0;
+            }
+            searched += 1;
+
+            if score > best {
+                best = score;
+                best_move = encode_move(m);
+                if score > alpha {
+                    alpha = score;
+                    if alpha >= beta {
+                        if is_quiet {
+                            let code = best_move;
+                            if self.killers[ply][0] != code {
+                                self.killers[ply][1] = self.killers[ply][0];
+                                self.killers[ply][0] = code;
+                            }
+                            let bonus = (depth * depth).min(1024);
+                            self.update_history(color, m, bonus);
+                            for q in &quiets_tried[..quiet_count] {
+                                self.update_history(color, *q, -bonus);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if is_quiet && quiet_count < quiets_tried.len() {
+                quiets_tried[quiet_count] = m;
+                quiet_count += 1;
+            }
+        }
+
+        let bound = if best >= beta {
+            BOUND_LOWER
+        } else if best > orig_alpha {
+            BOUND_EXACT
+        } else {
+            BOUND_UPPER
+        };
+        self.shared
+            .tt
+            .store(hash, best_move, score_to_tt(best, ply), depth, bound);
+
+        best
+    }
+
+    /// Iterative deepening at the root. Returns the best move found, its score
+    /// and the last fully searched depth.
+    fn iterate(&mut self, root: &Chess, root_hash: u64, max_depth: i32) -> (Option<Move>, i32, i32) {
+        let legal = root.legal_moves();
+        if legal.is_empty() {
+            return (None, 0, 0);
+        }
+
+        let mut root_moves: Vec<(Move, i32)> = legal
+            .iter()
+            .map(|&m| (m, self.score_move(root, m, 0, MAX_PLY)))
+            .collect();
+        root_moves.sort_by_key(|&(_, s)| -s);
+
+        let mut best_move = root_moves[0].0;
+        let mut best_score = 0;
+        let mut completed_depth = 0;
+
+        self.path.clear();
+        self.path.push(root_hash);
+
+        for depth in 1..=max_depth {
+            // Lazy SMP: helper threads skip some depths so they diverge from the main one.
+            if self.thread_id > 0 && depth > 1 && (depth as usize + self.thread_id) % 3 == 0 {
+                continue;
+            }
+
+            let mut alpha = -INF;
+            let beta = INF;
+            let mut iter_best: Option<(usize, i32)> = None;
+            let mut finished = true;
+
+            for idx in 0..root_moves.len() {
+                let m = root_moves[idx].0;
+                let mut child = root.clone();
+                child.play_unchecked(m);
+                let child_hash = hash_after(root, root_hash, m, &child);
+                self.path.push(child_hash);
+
+                let score = if idx == 0 {
+                    -self.search(&child, child_hash, depth - 1, -beta, -alpha, 1, true)
+                } else {
+                    let mut s =
+                        -self.search(&child, child_hash, depth - 1, -alpha - 1, -alpha, 1, true);
+                    if s > alpha && !self.stopped {
+                        s = -self.search(&child, child_hash, depth - 1, -beta, -alpha, 1, true);
+                    }
+                    s
+                };
+                self.path.pop();
+
+                if self.stopped {
+                    finished = false;
                     break;
                 }
 
                 if score > alpha {
                     alpha = score;
-                    current_best = m;
-                    found_move = true;
+                    iter_best = Some((idx, score));
                 }
             }
 
-            if found_move {
-                best_move = current_best;
+            if let Some((idx, score)) = iter_best {
+                // A move that beat the previous best inside an interrupted iteration
+                // is still trustworthy (the previous best was searched first).
+                best_move = root_moves[idx].0;
+                best_score = score;
+                let entry = root_moves.remove(idx);
+                root_moves.insert(0, entry);
+                if finished {
+                    completed_depth = depth;
+                }
+            }
+
+            if !finished {
+                break;
+            }
+
+            // Early exit when a forced mate (for either side) is fully resolved
+            if best_score.abs() >= MATE_BOUND && depth >= MATE - best_score.abs() {
+                break;
+            }
+            if root_moves.len() == 1 && depth >= 4 {
+                break;
             }
         }
 
-        Some(best_move)
+        (Some(best_move), best_score, completed_depth)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public engine interface
+// ---------------------------------------------------------------------------
+
+pub struct ChessEngine {
+    max_think_time: Duration,
+    tt: Arc<Tt>,
+    threads: usize,
+    nodes_visited: u64,
+}
+
+/// Default transposition table size in MiB.
+pub const DEFAULT_TT_MB: usize = 64;
+
+/// Number of search threads to use by default (leaves one core to the UI).
+pub fn default_thread_count() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .saturating_sub(1)
+        .clamp(1, 8)
+}
+
+impl ChessEngine {
+    #[allow(dead_code)]
+    pub fn new(think_time_secs: u64) -> Self {
+        Self::with_options(
+            Duration::from_secs(think_time_secs),
+            Arc::new(Tt::new(DEFAULT_TT_MB)),
+            default_thread_count(),
+        )
     }
 
-    fn alpha_beta(
-        &mut self,
-        pos: &Chess,
-        depth: u32,
-        mut alpha: i32,
-        beta: i32,
-        start_time: Instant,
-    ) -> i32 {
-        self.nodes_visited += 1;
-
-        if depth == 0 || pos.is_game_over() {
-            if pos.is_checkmate() {
-                return -30000 - (depth as i32); // Prefer faster mate
-            }
-            if pos.is_stalemate() {
-                return 0;
-            }
-            return evaluate_position(pos);
-        }
-
-        // Time check periodically
-        if self.nodes_visited % 1024 == 0 && start_time.elapsed() >= self.max_think_time {
-            return evaluate_position(pos);
-        }
-
-        let legal_moves = pos.legal_moves();
-        if legal_moves.is_empty() {
-            if pos.is_checkmate() {
-                return -30000 - (depth as i32);
-            }
-            return 0;
-        }
-
-        for m in legal_moves {
-            let next_pos = pos.clone().play(&m).unwrap();
-            let score = -self.alpha_beta(&next_pos, depth - 1, -beta, -alpha, start_time);
-
-            if score >= beta {
-                return beta; // Cut-off
-            }
-            if score > alpha {
-                alpha = score;
-            }
-        }
-
-        alpha
+    pub fn with_options(max_think_time: Duration, tt: Arc<Tt>, threads: usize) -> Self {
+        Self { max_think_time, tt, threads: threads.max(1), nodes_visited: 0 }
     }
+
+    #[allow(dead_code)]
+    pub fn nodes_visited(&self) -> u64 {
+        self.nodes_visited
+    }
+
+    /// Search best move using iterative deepening alpha-beta pruning
+    #[allow(dead_code)]
+    pub fn search_best_move(&mut self, pos: &Chess) -> Option<Move> {
+        let stop = AtomicBool::new(false);
+        self.search(pos, &stop).best_move
+    }
+
+    /// Full search. The search ends when the time limit is reached, when
+    /// `stop` becomes true, or when the result is certain.
+    pub fn search(&mut self, pos: &Chess, stop: &AtomicBool) -> SearchResult {
+        let start = Instant::now();
+        let legal = pos.legal_moves();
+        if legal.is_empty() {
+            return SearchResult::empty();
+        }
+        if legal.len() == 1 {
+            return SearchResult {
+                best_move: Some(legal[0]),
+                score: 0,
+                depth: 0,
+                nodes: 0,
+                elapsed: start.elapsed(),
+                pv: vec![legal[0]],
+            };
+        }
+
+        self.tt.new_search();
+        // The helper threads are stopped through a private flag so that a
+        // finished search never leaves the caller's flag in a changed state.
+        let local_stop = AtomicBool::new(false);
+        let shared = SharedSearch {
+            tt: &self.tt,
+            stop: &local_stop,
+            deadline: start + self.max_think_time,
+            total_nodes: AtomicU64::new(0),
+        };
+        let root_hash = hash_position(pos);
+        let threads = self.threads;
+
+        let (best_move, score, depth, main_nodes) = std::thread::scope(|scope| {
+            for id in 1..threads {
+                let shared = &shared;
+                std::thread::Builder::new()
+                    .name(format!("engine-helper-{id}"))
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let mut s = Searcher::new(shared, id);
+                        s.iterate(pos, root_hash, MAX_DEPTH);
+                        shared.total_nodes.fetch_add(s.nodes, Ordering::Relaxed);
+                    })
+                    .expect("failed to spawn engine helper thread");
+            }
+
+            // Forward the caller's stop request to the private flag.
+            let watcher = {
+                let shared = &shared;
+                std::thread::Builder::new()
+                    .name("engine-watch".into())
+                    .spawn_scoped(scope, move || {
+                        while !shared.stop.load(Ordering::Relaxed) {
+                            if stop.load(Ordering::Relaxed) {
+                                shared.stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    })
+                    .expect("failed to spawn engine watcher thread")
+            };
+
+            let main = std::thread::Builder::new()
+                .name("engine-main".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let mut s = Searcher::new(&shared, 0);
+                    let (m, sc, d) = s.iterate(pos, root_hash, MAX_DEPTH);
+                    // Tell helpers (and the watcher) to stop as soon as the main search is done.
+                    shared.stop.store(true, Ordering::Relaxed);
+                    (m, sc, d, s.nodes)
+                })
+                .expect("failed to spawn engine main thread");
+
+            let result = main.join().expect("engine main thread panicked");
+            let _ = watcher.join();
+            result
+        });
+
+        self.nodes_visited = shared.total_nodes.load(Ordering::Relaxed) + main_nodes;
+
+        let best_move = best_move.or_else(|| legal.first().copied());
+        let pv = best_move
+            .map(|m| extract_pv(&self.tt, pos, m, root_hash))
+            .unwrap_or_default();
+
+        SearchResult {
+            best_move,
+            score,
+            depth: depth.max(0) as u32,
+            nodes: self.nodes_visited,
+            elapsed: start.elapsed(),
+            pv,
+        }
+    }
+}
+
+/// Follows the transposition table to reconstruct the principal variation.
+fn extract_pv(tt: &Tt, root: &Chess, first: Move, root_hash: u64) -> Vec<Move> {
+    let mut pv = vec![first];
+    let mut pos = root.clone();
+    let mut hash = root_hash;
+    let mut seen = vec![hash];
+
+    let mut m = first;
+    for _ in 0..24 {
+        let mut child = pos.clone();
+        child.play_unchecked(m);
+        hash = hash_after(&pos, hash, m, &child);
+        if seen.contains(&hash) {
+            break;
+        }
+        seen.push(hash);
+        pos = child;
+
+        let Some(entry) = tt.probe(hash) else { break };
+        if entry.mv == 0 {
+            break;
+        }
+        let Some(next) = pos
+            .legal_moves()
+            .iter()
+            .copied()
+            .find(|&cand| encode_move(cand) == entry.mv)
+        else {
+            break;
+        };
+        pv.push(next);
+        m = next;
+    }
+    pv
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shakmaty::fen::Fen;
+    use shakmaty::uci::UciMove;
+    use shakmaty::CastlingMode;
+
+    fn position(fen: &str) -> Chess {
+        fen.parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap()
+    }
+
+    fn engine_ms(ms: u64) -> ChessEngine {
+        ChessEngine::with_options(Duration::from_millis(ms), Arc::new(Tt::new(16)), 2)
+    }
+
+    fn uci(m: Move) -> String {
+        UciMove::from_standard(m).to_string()
+    }
 
     #[test]
     fn test_initial_board_kings() {
@@ -362,5 +1364,152 @@ mod tests {
         let mut engine = ChessEngine::new(1);
         let best_move = engine.search_best_move(&chess);
         assert!(best_move.is_some());
+    }
+
+    #[test]
+    fn test_no_move_when_checkmated_or_stalemated() {
+        let mated = position("R5k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1");
+        let stalemate = position("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1");
+        let mut engine = engine_ms(100);
+        assert!(engine.search_best_move(&mated).is_none());
+        assert!(engine.search_best_move(&stalemate).is_none());
+    }
+
+    #[test]
+    fn test_evaluation_is_color_symmetric() {
+        // Guards against the flipped piece-square table bug: a position and its
+        // color-mirrored twin must have exactly opposite white-relative scores.
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4",
+            "8/5pk1/6p1/3P4/8/6P1/5PK1/8 w - - 0 1",
+            "4k3/8/8/3p4/4P3/8/2P5/4K3 w - - 0 1",
+        ] {
+            let pos = position(fen);
+            let board = pos.board().clone();
+            let mirrored = board.clone().into_mirrored();
+            assert_eq!(
+                evaluate_board_white(&board),
+                -evaluate_board_white(&mirrored),
+                "asymmetric evaluation for {fen}"
+            );
+        }
+        let start = Chess::default();
+        assert_eq!(evaluate_board_white(start.board()), 0);
+    }
+
+    #[test]
+    fn test_evaluation_prefers_advanced_pawns() {
+        // A white pawn on e4 must be better than on e2 (the original tables were flipped).
+        let advanced = position("4k3/8/8/8/4P3/8/8/4K3 w - - 0 1");
+        let home = position("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1");
+        assert!(evaluate_position(&advanced) > evaluate_position(&home));
+    }
+
+    #[test]
+    fn test_incremental_zobrist_matches_full_hash() {
+        let mut pos = Chess::default();
+        let mut hash = hash_position(&pos);
+        // deterministic pseudo-random playout
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for _ in 0..300 {
+            let moves = pos.legal_moves();
+            if moves.is_empty() {
+                break;
+            }
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let m = moves[(seed >> 33) as usize % moves.len()];
+            let mut child = pos.clone();
+            child.play_unchecked(m);
+            hash = hash_after(&pos, hash, m, &child);
+            assert_eq!(hash, hash_position(&child), "hash mismatch after {m}");
+            pos = child;
+        }
+    }
+
+    #[test]
+    fn test_null_move_hash_matches_full_hash() {
+        let pos = position("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3");
+        let hash = hash_position(&pos);
+        let null_pos = pos.clone().swap_turn().unwrap();
+        let mut null_hash = hash ^ Zobrist64::zobrist_for_white_turn().0;
+        if let Some(ep) = pos.ep_square(EP_MODE) {
+            null_hash ^= Zobrist64::zobrist_for_en_passant_file(ep.file()).0;
+        }
+        assert_eq!(null_hash, hash_position(&null_pos));
+    }
+
+    #[test]
+    fn test_tt_roundtrip_and_mate_scores() {
+        let tt = Tt::new(1);
+        tt.store(0xdead_beef_cafe_f00d, 1234, -77, 9, BOUND_LOWER);
+        let e = tt.probe(0xdead_beef_cafe_f00d).unwrap();
+        assert_eq!((e.mv, e.score, e.depth, e.bound), (1234, -77, 9, BOUND_LOWER));
+        assert!(tt.probe(0x1111_2222_3333_4444).is_none());
+        assert_eq!(score_from_tt(score_to_tt(MATE - 5, 3), 3), MATE - 5);
+        assert_eq!(score_from_tt(score_to_tt(-MATE + 5, 3), 3), -MATE + 5);
+    }
+
+    #[test]
+    fn test_finds_mate_in_one() {
+        let pos = position("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1");
+        let mut engine = engine_ms(1000);
+        let result = engine.search(&pos, &AtomicBool::new(false));
+        assert_eq!(uci(result.best_move.unwrap()), "a1a8");
+        assert_eq!(result.mate_in(), Some(1));
+    }
+
+    #[test]
+    fn test_finds_mate_in_two() {
+        // Verified with an independent brute-force solver: forced mate in 2.
+        let pos = position("2k4K/8/8/8/8/8/Q2R4/8 w - - 0 1");
+        let mut engine = engine_ms(3000);
+        let result = engine.search(&pos, &AtomicBool::new(false));
+        assert_eq!(result.mate_in(), Some(2), "unexpected result: {result:?}");
+    }
+
+    #[test]
+    fn test_captures_hanging_queen() {
+        let pos = position("rnb1kbnr/pppp1ppp/8/4p3/4P2q/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 1");
+        let mut engine = engine_ms(500);
+        let best = engine.search_best_move(&pos).unwrap();
+        assert_eq!(uci(best), "f3h4");
+    }
+
+    #[test]
+    fn test_saves_attacked_queen() {
+        // The black queen on d4 is attacked by the e3 pawn.
+        let pos = position("rnb1kbnr/pppppppp/8/8/3q4/4P3/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
+        let mut engine = engine_ms(500);
+        let best = engine.search_best_move(&pos).unwrap();
+        assert_eq!(uci(best).get(0..2), Some("d4"));
+    }
+
+    #[test]
+    fn test_stop_flag_interrupts_search() {
+        let pos = Chess::default();
+        let mut engine =
+            ChessEngine::with_options(Duration::from_secs(60), Arc::new(Tt::new(16)), 2);
+        let stop = AtomicBool::new(true);
+        let start = Instant::now();
+        let result = engine.search(&pos, &stop);
+        assert!(result.best_move.is_some());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_palette_limits() {
+        let board = Board::default();
+        let white_queen = Piece { color: Color::White, role: Role::Queen };
+        assert!(can_place_from_palette(&board, white_queen).is_err());
+        let mut empty = Board::empty();
+        assert!(can_place_from_palette(&empty, white_queen).is_ok());
+        empty.set_piece_at(Square::D1, white_queen);
+        assert_eq!(
+            can_place_from_palette(&empty, white_queen),
+            Err(PositionValidationError::TooManyQueens(Color::White))
+        );
     }
 }

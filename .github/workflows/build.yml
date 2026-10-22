@@ -2,45 +2,101 @@ name: Build Windows Executable
 
 on:
   push:
-    branches: [ main, master ]
-    tags: [ 'v*' ]
+    branches: [main, master]
+    tags: ['v*']
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RECKLESS_VERSION: v0.10.0-dev-7300f044
 
 jobs:
   build-windows:
     name: Build Windows x86_64 Release
     runs-on: windows-latest
+    permissions:
+      contents: write # needed only to attach the files to a release on tags
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.99.1
           targets: x86_64-pc-windows-msvc
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
+      # Download the Reckless engine binaries and check that each file is present and non-empty.
+      - name: Download Reckless engine binaries
+        shell: pwsh
+        run: |
+          $base = "https://github.com/codedeliveryservice/Reckless/releases/download/$env:RECKLESS_VERSION"
+          $files = @(
+            "reckless-windows-avx2.exe",
+            "reckless-windows-generic.exe"
+          )
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          foreach ($name in $files) {
+            $url = "$base/$name"
+            $output = "dist/$name"
+
+            Invoke-WebRequest -Uri $url -OutFile $output
+
+            if (!(Test-Path $output) -or (Get-Item $output).Length -eq 0) {
+              throw "Download failed or file is empty: $name"
+            }
+          }
+
+      # Run tests with the release profile so the engine tests run at full speed.
       - name: Run Tests
-        run: cargo test --verbose
+        shell: pwsh
+        env:
+          RUSTCHESSMOVE_RECKLESS: ${{ github.workspace }}\dist\reckless-windows-generic.exe
+        run: cargo test --release --locked --verbose
 
       - name: Build Release Binary
-        run: cargo build --release --verbose
+        run: cargo build --release --locked --verbose
 
-      - name: Upload Windows Executable Artifact
-        uses: actions/upload-artifact@v4
+      - name: Add RustChessMove executable to distribution
+        shell: pwsh
+        run: |
+          $exe = "target/release/RustChessMove.exe"
+          if (!(Test-Path $exe)) {
+            throw "Executable not found: $exe"
+          }
+          Copy-Item $exe dist/
+
+      - name: Upload Windows Build Artifact
+        uses: actions/upload-artifact@v7
         with:
           name: RustChessMove-Windows-x86_64
-          path: target/release/RustChessMove.exe
+          path: dist/
           if-no-files-found: error
+
+      - name: Zip distribution for the release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: Compress-Archive -Path dist/* -DestinationPath RustChessMove-Windows-x86_64.zip
 
       - name: Create Release on Tag
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          files: target/release/RustChessMove.exe
+          files: RustChessMove-Windows-x86_64.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,13 +1,35 @@
 [package]
 name = "RustChessMove"
-version = "0.1.0"
-edition = "2021"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99.1"
 
 [dependencies]
-eframe = "0.29"
-egui = "0.29"
-egui_extras = { version = "0.29", features = ["svg", "image"] }
-shakmaty = "0.27"
-crossbeam-channel = "0.5"
-rand = "0.8"
-image = "0.25"
+# glow (OpenGL) backend instead of the new default wgpu: much smaller binary,
+# faster startup and works on old GPUs / VMs.
+eframe = { version = "0.37", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
+# Direct dependency only to enable the bundled monochrome emoji font, which
+# contains the chess glyphs (♚ ♛ ♜ ♝ ♞ ♟) and 🔄 used by the UI.
+egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
+shakmaty = "0.30"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
+incremental = false
+
+# Faster local iteration, still reasonably quick engine in debug-ish builds.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev]
+opt-level = 1
