@@ -1,7 +1,8 @@
 //! Minimal UCI client used to drive an external chess engine (Reckless).
 //!
 //! The engine runs as a child process that talks over stdin/stdout. On Windows the
-//! process is created without a console window, so nothing flashes on screen.
+//! process is created without a console window and with a lowered priority, so nothing
+//! flashes on screen and the UI stays smooth even while every core is searching.
 
 use crate::engine::{MATE, SearchResult};
 use shakmaty::fen::Fen;
@@ -17,25 +18,37 @@ use std::time::{Duration, Instant};
 /// Name of the environment variable that can point to any UCI engine executable.
 pub const ENGINE_PATH_ENV: &str = "RUSTCHESSMOVE_RECKLESS";
 
-/// Transposition table size given to the external engine, in MiB.
-pub const HASH_MB: usize = 128;
+/// Bounds of the transposition table given to the engine, in MiB. Reckless touches the
+/// whole table as soon as it is allocated, so the size directly becomes RAM usage.
+const MIN_HASH_MB: usize = 16;
+const MAX_HASH_MB: usize = 128;
+/// A search fills roughly this much table per thread and second of thinking.
+const HASH_MB_PER_THREAD_SECOND: usize = 4;
 
+/// How long the engine may stay silent before it is considered stuck.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// Extra time the engine gets after its `movetime` before it is considered stuck.
 const ANSWER_GRACE: Duration = Duration::from_secs(5);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
-/// Number of search threads for the external engine (leaves one core to the UI).
+/// Search threads for the external engine: every logical core. The UI is idle while the
+/// engine thinks, and the engine process runs at a lower priority than the UI anyway.
 pub fn default_threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .saturating_sub(1)
-        .max(1)
+    std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
-/// True when the CPU can run the x86-64-v3 (AVX2) builds of Reckless.
+/// Transposition table size (MiB, a power of two) that suits `threads` threads thinking
+/// for `think`: big enough not to lose information, small enough not to waste RAM.
+pub fn hash_for(think: Duration, threads: usize) -> usize {
+    let wanted = think.as_secs().max(1) as usize * threads.max(1) * HASH_MB_PER_THREAD_SECOND;
+    wanted.next_power_of_two().clamp(MIN_HASH_MB, MAX_HASH_MB)
+}
+
+/// CPU features needed by the `-avx2` builds of Reckless (x86-64-v3).
 fn cpu_has_avx2_build_support() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -51,9 +64,36 @@ fn cpu_has_avx2_build_support() -> bool {
     }
 }
 
+/// CPU features needed by the `-avx512` builds of Reckless (Ice Lake / Zen 4 or newer).
+fn cpu_has_avx512_build_support() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        cpu_has_avx2_build_support()
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512cd")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+            && std::arch::is_x86_feature_detected!("avx512vbmi")
+            && std::arch::is_x86_feature_detected!("avx512vbmi2")
+            && std::arch::is_x86_feature_detected!("avx512bitalg")
+            && std::arch::is_x86_feature_detected!("gfni")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Folder of the program (`None` if unknown).
+fn program_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
 /// Executables that may contain Reckless, best candidate first. Only files that exist
 /// are returned. The search order is: the path in `RUSTCHESSMOVE_RECKLESS`, then the
-/// folder of this program and its `engines` sub-folder.
+/// folder of this program and its `engines` sub-folder, fastest CPU build first.
 pub fn find_reckless_candidates() -> Vec<PathBuf> {
     let mut found = Vec::new();
 
@@ -65,16 +105,16 @@ pub fn find_reckless_candidates() -> Vec<PathBuf> {
 
     let (platform, ext) = if cfg!(windows) { ("windows", ".exe") } else { ("linux", "") };
     let mut names = Vec::new();
+    if cpu_has_avx512_build_support() {
+        names.push(format!("reckless-{platform}-avx512{ext}"));
+    }
     if cpu_has_avx2_build_support() {
         names.push(format!("reckless-{platform}-avx2{ext}"));
     }
     names.push(format!("reckless-{platform}-generic{ext}"));
     names.push(format!("reckless{ext}"));
 
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-    {
+    if let Some(dir) = program_dir() {
         for folder in [dir.clone(), dir.join("engines")] {
             for name in &names {
                 let candidate = folder.join(name);
@@ -88,16 +128,26 @@ pub fn find_reckless_candidates() -> Vec<PathBuf> {
     found
 }
 
+/// A `syzygy` folder next to the program enables endgame tablebases (perfect play with
+/// few pieces left). Without the folder nothing changes.
+fn syzygy_dir() -> Option<PathBuf> {
+    Some(program_dir()?.join("syzygy")).filter(|dir| dir.is_dir())
+}
+
 pub struct UciEngine {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<String>,
     name: String,
+    threads: usize,
+    hash_mb: usize,
+    last_used: Instant,
 }
 
 impl UciEngine {
-    /// Starts the engine and performs the UCI handshake.
-    pub fn start(path: &Path, threads: usize, hash_mb: usize) -> Result<Self, String> {
+    /// Starts the engine, performs the UCI handshake and checks that it really searches.
+    /// A build that cannot run on this CPU fails here, so the caller can try the next one.
+    pub fn start(path: &Path, threads: usize) -> Result<Self, String> {
         let mut command = Command::new(path);
         command
             .stdin(Stdio::piped())
@@ -109,7 +159,7 @@ impl UciEngine {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(CREATE_NO_WINDOW);
+            command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         }
 
         let mut child = command
@@ -133,12 +183,20 @@ impl UciEngine {
             .map_err(|e| format!("cannot start reader thread: {e}"))?;
 
         // If the handshake fails, dropping `engine` kills the child process.
-        let mut engine = Self { child, stdin, lines: rx, name: String::new() };
-        engine.handshake(threads, hash_mb)?;
+        let mut engine = Self {
+            child,
+            stdin,
+            lines: rx,
+            name: String::new(),
+            threads: threads.max(1),
+            hash_mb: MIN_HASH_MB,
+            last_used: Instant::now(),
+        };
+        engine.handshake()?;
         Ok(engine)
     }
 
-    fn handshake(&mut self, threads: usize, hash_mb: usize) -> Result<(), String> {
+    fn handshake(&mut self) -> Result<(), String> {
         self.send("uci")?;
         let mut name = String::new();
         self.wait_until(STARTUP_TIMEOUT, |line| {
@@ -149,11 +207,19 @@ impl UciEngine {
         })?;
         self.name = if name.is_empty() { "UCI engine".to_string() } else { name };
 
-        self.send(&format!("setoption name Threads value {}", threads.max(1)))?;
-        self.send(&format!("setoption name Hash value {}", hash_mb.max(1)))?;
+        self.send(&format!("setoption name Threads value {}", self.threads))?;
+        self.send(&format!("setoption name Hash value {}", self.hash_mb))?;
         self.send("setoption name MoveOverhead value 10")?;
-        self.send("isready")?;
-        self.wait_until(STARTUP_TIMEOUT, |line| line.trim() == "readyok")
+        if let Some(dir) = syzygy_dir() {
+            self.send(&format!("setoption name SyzygyPath value {}", dir.display()))?;
+        }
+        self.ready()?;
+
+        // A short real search proves that the build runs on this CPU (an unsupported
+        // instruction would kill the process) and warms the search threads up.
+        self.send("position startpos")?;
+        self.send("go depth 6")?;
+        self.wait_until(STARTUP_TIMEOUT, |line| line.starts_with("bestmove"))
     }
 
     /// Engine name reported in `id name`, for example "Reckless 0.9.0".
@@ -161,10 +227,31 @@ impl UciEngine {
         &self.name
     }
 
+    /// Time since the engine last did something.
+    pub fn idle_for(&self) -> Duration {
+        self.last_used.elapsed()
+    }
+
     fn send(&mut self, command: &str) -> Result<(), String> {
         writeln!(self.stdin, "{command}")
             .and_then(|()| self.stdin.flush())
             .map_err(|e| format!("cannot talk to the engine: {e}"))
+    }
+
+    /// Waits until the engine has processed everything sent so far.
+    fn ready(&mut self) -> Result<(), String> {
+        self.send("isready")?;
+        self.wait_until(STARTUP_TIMEOUT, |line| line.trim() == "readyok")
+    }
+
+    /// Resizes the transposition table (which also clears it) when the size changes.
+    fn set_hash(&mut self, mb: usize) -> Result<(), String> {
+        if mb != self.hash_mb {
+            self.send(&format!("setoption name Hash value {mb}"))?;
+            self.ready()?;
+            self.hash_mb = mb;
+        }
+        Ok(())
     }
 
     /// Reads lines until `done` returns true.
@@ -176,15 +263,9 @@ impl UciEngine {
         let deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err("the engine did not answer in time".to_string());
-            }
             match self.lines.recv_timeout(left) {
-                Ok(line) => {
-                    if done(&line) {
-                        return Ok(());
-                    }
-                }
+                Ok(line) if done(&line) => return Ok(()),
+                Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => {
                     return Err("the engine did not answer in time".to_string());
                 }
@@ -203,23 +284,14 @@ impl UciEngine {
         think: Duration,
         stop: &AtomicBool,
     ) -> Result<SearchResult, String> {
-        let start = Instant::now();
-
         // Reckless aborts on positions without legal moves, so never send those. A forced
         // move needs no thinking either.
-        let legal = pos.legal_moves();
-        if legal.len() <= 1 {
-            let best_move = legal.first().copied();
-            return Ok(SearchResult {
-                best_move,
-                score: 0,
-                depth: 0,
-                nodes: 0,
-                elapsed: start.elapsed(),
-                pv: best_move.into_iter().collect(),
-            });
+        if let Some(result) = SearchResult::trivial(pos) {
+            return Ok(result);
         }
 
+        self.set_hash(hash_for(think, self.threads))?;
+        let start = Instant::now();
         while self.lines.try_recv().is_ok() {} // forget anything left over
 
         let fen = Fen::from_position(pos, EnPassantMode::Legal);
@@ -245,22 +317,16 @@ impl UciEngine {
 
             match self.lines.recv_timeout(Duration::from_millis(10)) {
                 Ok(line) => {
-                    let mut tokens = line.split_whitespace();
-                    match tokens.next() {
-                        Some("bestmove") => break tokens.next().unwrap_or("0000").to_string(),
-                        Some("info") => {
-                            if let Some(info) = parse_info(&line) {
-                                depth = info.depth.unwrap_or(depth);
-                                nodes = info.nodes.unwrap_or(nodes);
-                                if let Some(s) = info.score {
-                                    score = s;
-                                }
-                                if !info.pv.is_empty() {
-                                    pv_text = info.pv;
-                                }
-                            }
+                    if let Some(rest) = line.strip_prefix("bestmove") {
+                        break rest.split_whitespace().next().unwrap_or("0000").to_string();
+                    }
+                    if let Some(info) = parse_info(&line) {
+                        depth = info.depth.unwrap_or(depth);
+                        nodes = info.nodes.unwrap_or(nodes);
+                        score = info.score.unwrap_or(score);
+                        if !info.pv.is_empty() {
+                            pv_text = info.pv;
                         }
-                        _ => {}
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -269,6 +335,7 @@ impl UciEngine {
                 }
             }
         };
+        self.last_used = Instant::now();
 
         let best_move = if best == "0000" || best == "(none)" {
             None
@@ -353,9 +420,7 @@ fn parse_info(line: &str) -> Option<InfoLine> {
                 _ => {}
             },
             "lowerbound" | "upperbound" => is_bound = true,
-            "pv" => {
-                info.pv = tokens.by_ref().map(str::to_string).collect();
-            }
+            "pv" => info.pv = tokens.by_ref().map(str::to_string).collect(),
             _ => {}
         }
     }
@@ -440,15 +505,25 @@ mod tests {
     }
 
     #[test]
+    fn test_hash_size_follows_threads_and_thinking_time() {
+        let secs = Duration::from_secs;
+        assert_eq!(hash_for(secs(1), 1), MIN_HASH_MB);
+        assert_eq!(hash_for(secs(1), 8), 32);
+        assert_eq!(hash_for(secs(5), 8), MAX_HASH_MB);
+        assert_eq!(hash_for(secs(30), 64), MAX_HASH_MB);
+        assert!(hash_for(Duration::ZERO, 0) >= MIN_HASH_MB);
+    }
+
+    #[test]
     fn test_missing_engine_fails_cleanly() {
-        let err = UciEngine::start(Path::new("/definitely/not/here/engine"), 1, 16).err();
+        let err = UciEngine::start(Path::new("/definitely/not/here/engine"), 1).err();
         assert!(err.is_some());
     }
 
     #[test]
     fn test_real_engine_plays_and_finds_mate() {
         let Some(path) = engine_path() else { return };
-        let mut engine = UciEngine::start(&path, 1, 16).expect("engine starts");
+        let mut engine = UciEngine::start(&path, 1).expect("engine starts");
         assert!(engine.name().contains("Reckless"), "name: {}", engine.name());
 
         let stop = AtomicBool::new(false);
@@ -474,7 +549,7 @@ mod tests {
     #[test]
     fn test_real_engine_handles_castling_and_en_passant_positions() {
         let Some(path) = engine_path() else { return };
-        let mut engine = UciEngine::start(&path, 1, 16).expect("engine starts");
+        let mut engine = UciEngine::start(&path, 1).expect("engine starts");
         let stop = AtomicBool::new(false);
         for fen in [
             "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 1",
@@ -491,7 +566,7 @@ mod tests {
     #[test]
     fn test_real_engine_stop_flag_ends_the_search_early_and_engine_stays_usable() {
         let Some(path) = engine_path() else { return };
-        let mut engine = UciEngine::start(&path, 1, 16).expect("engine starts");
+        let mut engine = UciEngine::start(&path, 1).expect("engine starts");
         let stop = Arc::new(AtomicBool::new(false));
         let setter = {
             let stop = Arc::clone(&stop);
@@ -518,7 +593,7 @@ mod tests {
     #[test]
     fn test_no_move_for_a_finished_game() {
         let Some(path) = engine_path() else { return };
-        let mut engine = UciEngine::start(&path, 1, 16).expect("engine starts");
+        let mut engine = UciEngine::start(&path, 1).expect("engine starts");
         let stop = AtomicBool::new(false);
         let mated = position("R5k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1");
         let result = engine

@@ -45,6 +45,7 @@ jobs:
         run: |
           $base = "https://github.com/codedeliveryservice/Reckless/releases/download/$env:RECKLESS_VERSION"
           $files = @(
+            "reckless-windows-avx512.exe",
             "reckless-windows-avx2.exe",
             "reckless-windows-generic.exe"
           )

@@ -244,79 +244,35 @@ fn pst_index(sq: Square, color: Color) -> usize {
 // Validation helpers used by the UI
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PositionValidationError {
-    MissingWhiteKing,
-    MissingBlackKing,
-    MultipleWhiteKings,
-    MultipleBlackKings,
-    TooManyPawns(Color),
-    TooManyQueens(Color),
-    TooManyRooks(Color),
-    TooManyKnights(Color),
-    TooManyBishops(Color),
-}
-
-impl std::fmt::Display for PositionValidationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingWhiteKing => write!(f, "Position must have exactly 1 White King!"),
-            Self::MissingBlackKing => write!(f, "Position must have exactly 1 Black King!"),
-            Self::MultipleWhiteKings => write!(f, "Multiple White Kings on board!"),
-            Self::MultipleBlackKings => write!(f, "Multiple Black Kings on board!"),
-            Self::TooManyPawns(c) => write!(f, "Too many pawns from palette for {c:?}"),
-            Self::TooManyQueens(c) => write!(f, "Too many queens from palette for {c:?}"),
-            Self::TooManyRooks(c) => write!(f, "Too many rooks from palette for {c:?}"),
-            Self::TooManyKnights(c) => write!(f, "Too many knights from palette for {c:?}"),
-            Self::TooManyBishops(c) => write!(f, "Too many bishops from palette for {c:?}"),
+/// Both sides must have exactly one king.
+pub fn validate_kings(board: &Board) -> Result<(), String> {
+    for (color, name) in [(Color::White, "White"), (Color::Black, "Black")] {
+        match board.by_piece(Piece { color, role: Role::King }).count() {
+            0 => return Err(format!("Position must have exactly 1 {name} King!")),
+            1 => {}
+            _ => return Err(format!("Multiple {name} Kings on board!")),
         }
     }
+    Ok(())
 }
 
-/// Validation for position kings count
-pub fn validate_kings(board: &Board) -> Result<(), PositionValidationError> {
-    let white_kings = board
-        .by_piece(Piece { color: Color::White, role: Role::King })
-        .count();
-    let black_kings = board
-        .by_piece(Piece { color: Color::Black, role: Role::King })
-        .count();
-
-    match (white_kings, black_kings) {
-        (0, _) => Err(PositionValidationError::MissingWhiteKing),
-        (2.., _) => Err(PositionValidationError::MultipleWhiteKings),
-        (_, 0) => Err(PositionValidationError::MissingBlackKing),
-        (_, 2..) => Err(PositionValidationError::MultipleBlackKings),
-        _ => Ok(()),
-    }
-}
-
-/// Check whether placing a piece from the palette exceeds manual placement limits
-pub fn can_place_from_palette(
-    board: &Board,
-    piece_to_place: Piece,
-) -> Result<(), PositionValidationError> {
-    let count = board.by_piece(piece_to_place).count();
-
-    let max_allowed = match piece_to_place.role {
-        Role::King | Role::Queen => 1,
-        Role::Rook | Role::Bishop | Role::Knight => 2,
-        Role::Pawn => 8,
+/// Checks whether placing a piece from the palette stays within the manual placement limits.
+pub fn can_place_from_palette(board: &Board, piece: Piece) -> Result<(), String> {
+    let (max_allowed, plural) = match piece.role {
+        Role::King => (1, "kings"),
+        Role::Queen => (1, "queens"),
+        Role::Rook => (2, "rooks"),
+        Role::Bishop => (2, "bishops"),
+        Role::Knight => (2, "knights"),
+        Role::Pawn => (8, "pawns"),
     };
-
-    if count < max_allowed {
+    if board.by_piece(piece).count() < max_allowed {
         return Ok(());
     }
-
-    let color = piece_to_place.color;
-    Err(match piece_to_place.role {
-        Role::Pawn => PositionValidationError::TooManyPawns(color),
-        Role::Queen => PositionValidationError::TooManyQueens(color),
-        Role::Rook => PositionValidationError::TooManyRooks(color),
-        Role::Knight => PositionValidationError::TooManyKnights(color),
-        Role::Bishop => PositionValidationError::TooManyBishops(color),
-        Role::King if color == Color::White => PositionValidationError::MultipleWhiteKings,
-        Role::King => PositionValidationError::MultipleBlackKings,
+    Err(if piece.role == Role::King {
+        format!("Multiple {:?} Kings on board!", piece.color)
+    } else {
+        format!("Too many {plural} from palette for {:?}", piece.color)
     })
 }
 
@@ -549,6 +505,18 @@ impl Tt {
     }
 }
 
+/// Selection-sort step: moves the best-scored move among `i..` to index `i`.
+fn pick_best(moves: &mut [Move], scores: &mut [i32], i: usize) {
+    let mut best = i;
+    for j in i + 1..moves.len() {
+        if scores[j] > scores[best] {
+            best = j;
+        }
+    }
+    moves.swap(i, best);
+    scores.swap(i, best);
+}
+
 #[inline]
 fn score_to_tt(score: i32, ply: usize) -> i32 {
     if score >= MATE_BOUND {
@@ -595,15 +563,21 @@ pub struct SearchResult {
 }
 
 impl SearchResult {
-    fn empty() -> Self {
-        Self {
-            best_move: None,
-            score: 0,
-            depth: 0,
-            nodes: 0,
-            elapsed: Duration::ZERO,
-            pv: Vec::new(),
-        }
+    /// Result for positions that need no search: no legal move (game over) or a single
+    /// forced move. `None` when there is a real choice to make.
+    pub fn trivial(pos: &Chess) -> Option<Self> {
+        let legal = pos.legal_moves();
+        (legal.len() <= 1).then(|| {
+            let best_move = legal.first().copied();
+            Self {
+                best_move,
+                score: 0,
+                depth: 0,
+                nodes: 0,
+                elapsed: Duration::ZERO,
+                pv: best_move.into_iter().collect(),
+            }
+        })
     }
 
     /// Mate distance in moves if the score is a forced mate
@@ -776,15 +750,7 @@ impl<'a> Searcher<'a> {
         }
 
         for i in 0..count {
-            // selection sort step
-            let mut best_idx = i;
-            for j in i + 1..count {
-                if scores[j] > scores[best_idx] {
-                    best_idx = j;
-                }
-            }
-            moves.swap(i, best_idx);
-            scores.swap(i, best_idx);
+            pick_best(&mut moves[..count], &mut scores[..count], i);
             let m = moves[i];
 
             if !in_check {
@@ -946,14 +912,7 @@ impl<'a> Searcher<'a> {
         let color = pos.turn();
 
         for i in 0..n {
-            let mut best_idx = i;
-            for j in i + 1..n {
-                if scores[j] > scores[best_idx] {
-                    best_idx = j;
-                }
-            }
-            moves.swap(i, best_idx);
-            scores.swap(i, best_idx);
+            pick_best(&mut moves, &mut scores[..n], i);
             let m = moves[i];
 
             let is_quiet = !m.is_capture() && !m.is_promotion();
@@ -1156,7 +1115,6 @@ pub struct ChessEngine {
     max_think_time: Duration,
     tt: Arc<Tt>,
     threads: usize,
-    nodes_visited: u64,
 }
 
 /// Default transposition table size in MiB.
@@ -1171,49 +1129,17 @@ pub fn default_thread_count() -> usize {
 }
 
 impl ChessEngine {
-    #[allow(dead_code)]
-    pub fn new(think_time_secs: u64) -> Self {
-        Self::with_options(
-            Duration::from_secs(think_time_secs),
-            Arc::new(Tt::new(DEFAULT_TT_MB)),
-            default_thread_count(),
-        )
-    }
-
     pub fn with_options(max_think_time: Duration, tt: Arc<Tt>, threads: usize) -> Self {
-        Self { max_think_time, tt, threads: threads.max(1), nodes_visited: 0 }
-    }
-
-    #[allow(dead_code)]
-    pub fn nodes_visited(&self) -> u64 {
-        self.nodes_visited
-    }
-
-    /// Search best move using iterative deepening alpha-beta pruning
-    #[allow(dead_code)]
-    pub fn search_best_move(&mut self, pos: &Chess) -> Option<Move> {
-        let stop = AtomicBool::new(false);
-        self.search(pos, &stop).best_move
+        Self { max_think_time, tt, threads: threads.max(1) }
     }
 
     /// Full search. The search ends when the time limit is reached, when
     /// `stop` becomes true, or when the result is certain.
     pub fn search(&mut self, pos: &Chess, stop: &AtomicBool) -> SearchResult {
+        if let Some(result) = SearchResult::trivial(pos) {
+            return result;
+        }
         let start = Instant::now();
-        let legal = pos.legal_moves();
-        if legal.is_empty() {
-            return SearchResult::empty();
-        }
-        if legal.len() == 1 {
-            return SearchResult {
-                best_move: Some(legal[0]),
-                score: 0,
-                depth: 0,
-                nodes: 0,
-                elapsed: start.elapsed(),
-                pv: vec![legal[0]],
-            };
-        }
 
         self.tt.new_search();
         // The helper threads are stopped through a private flag so that a
@@ -1276,9 +1202,8 @@ impl ChessEngine {
             result
         });
 
-        self.nodes_visited = shared.total_nodes.load(Ordering::Relaxed) + main_nodes;
-
-        let best_move = best_move.or_else(|| legal.first().copied());
+        let nodes = shared.total_nodes.load(Ordering::Relaxed) + main_nodes;
+        let best_move = best_move.or_else(|| pos.legal_moves().first().copied());
         let pv = best_move
             .map(|m| extract_pv(&self.tt, pos, m, root_hash))
             .unwrap_or_default();
@@ -1287,7 +1212,7 @@ impl ChessEngine {
             best_move,
             score,
             depth: depth.max(0) as u32,
-            nodes: self.nodes_visited,
+            nodes,
             elapsed: start.elapsed(),
             pv,
         }
@@ -1344,6 +1269,12 @@ mod tests {
             .unwrap()
     }
 
+    impl ChessEngine {
+        fn search_best_move(&mut self, pos: &Chess) -> Option<Move> {
+            self.search(pos, &AtomicBool::new(false)).best_move
+        }
+    }
+
     fn engine_ms(ms: u64) -> ChessEngine {
         ChessEngine::with_options(Duration::from_millis(ms), Arc::new(Tt::new(16)), 2)
     }
@@ -1361,7 +1292,7 @@ mod tests {
     #[test]
     fn test_engine_finds_move() {
         let chess = Chess::default();
-        let mut engine = ChessEngine::new(1);
+        let mut engine = engine_ms(1000);
         let best_move = engine.search_best_move(&chess);
         assert!(best_move.is_some());
     }
@@ -1507,9 +1438,7 @@ mod tests {
         let mut empty = Board::empty();
         assert!(can_place_from_palette(&empty, white_queen).is_ok());
         empty.set_piece_at(Square::D1, white_queen);
-        assert_eq!(
-            can_place_from_palette(&empty, white_queen),
-            Err(PositionValidationError::TooManyQueens(Color::White))
-        );
+        let err = can_place_from_palette(&empty, white_queen).unwrap_err();
+        assert!(err.contains("queens") && err.contains("White"), "{err}");
     }
 }
