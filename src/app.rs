@@ -1,7 +1,9 @@
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Vec2};
 use shakmaty::san::SanPlus;
-use shakmaty::{Chess, Color, Move, MoveList, Piece, Position, Role, Square};
-#[cfg(test)]
-use shakmaty::{Board, Rank};
+use shakmaty::{
+    Bitboard, Board, CastlingMode, Chess, Color, File, Move, MoveList, Piece, Position, Rank,
+    Role, Setup, Square,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -10,17 +12,31 @@ use std::time::Duration;
 
 use crate::engine::{
     ChessEngine, DEFAULT_TT_MB, SearchResult, Tt, can_place_from_palette, default_thread_count,
+    validate_kings,
 };
-use crate::game_state::GameState;
 use crate::uci_engine::{self, UciEngine};
 
 pub struct EngineResult {
+    /// Identifies the search this result belongs to, so stale results are ignored.
     search_id: u64,
+    /// The position that was searched (needed to print the move in SAN).
     position: Chess,
     result: SearchResult,
+    /// Name of the engine that produced the result, for example "Reckless 0.9.0".
     engine_name: String,
+    /// Explains why the built-in engine had to step in for Reckless, if it did.
     note: Option<String>,
 }
+
+/// Which engine calculates the moves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EngineKind {
+    Reckless,
+    Builtin,
+}
+
+/// Shared slot that keeps the external engine process alive between searches.
+type UciSlot = Arc<Mutex<Option<UciEngine>>>;
 
 /// Runs one search with the selected engine. Reckless is used when it is selected and
 /// available; if it cannot start or stops answering, the built-in engine takes over so
@@ -81,104 +97,94 @@ fn run_search(
     }
 }
 
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum EngineKind {
-    Reckless,
-    Builtin,
-}
-
-type UciSlot = Arc<Mutex<Option<UciEngine>>>;
-
-struct EngineReceiver(Mutex<Receiver<EngineResult>>);
-
-impl EngineReceiver {
-    fn new(receiver: Receiver<EngineResult>) -> Self {
-        Self(Mutex::new(receiver))
-    }
-
-    fn try_recv(&self) -> Result<EngineResult, std::sync::mpsc::TryRecvError> {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .try_recv()
-    }
-
-    #[cfg(test)]
-    fn recv_timeout(
-        &self,
-        timeout: Duration,
-    ) -> Result<EngineResult, std::sync::mpsc::RecvTimeoutError> {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .recv_timeout(timeout)
-    }
-}
-
+/// Thinking time of the engine when the program starts.
 const DEFAULT_THINK_TIME_SECS: u64 = 1;
-pub(crate) const DEFAULT_BOARD_SCALE_PCT: u32 = 100;
-pub(crate) const MIN_BOARD_SCALE_PCT: u32 = 50;
-pub(crate) const MAX_BOARD_SCALE_PCT: u32 = 150;
-pub(crate) const BASE_BOARD_SIZE: f32 = 480.0;
-pub(crate) const ENGINE_IDLE_RELEASE: Duration = Duration::from_secs(60);
-#[cfg(test)]
+
+/// Zoom of the board and of the palettes (percent of `BASE_BOARD_SIZE`).
+const DEFAULT_BOARD_SCALE_PCT: u32 = 100;
+const MIN_BOARD_SCALE_PCT: u32 = 50;
+const MAX_BOARD_SCALE_PCT: u32 = 150;
+/// Side of the board in pixels at 100 %. It does not depend on the window size, so
+/// resizing the window never changes the board: only the zoom slider does.
+const BASE_BOARD_SIZE: f32 = 480.0;
+/// The zoom slider moves in steps of this many percent. Fewer distinct sizes also keep
+/// the glyph cache of the piece font small.
+const BOARD_SCALE_STEP_PCT: f64 = 5.0;
+
+/// Width of the fixed "Options & Controls" panel. The panel never depends on the size
+/// of the board, so a control never moves under the mouse while it is being dragged.
+const SIDE_PANEL_WIDTH: f32 = 370.0;
+
+/// The external engine process is shut down after this long without a search, which
+/// gives back the memory of its network and hash table. It restarts on the next search.
+const ENGINE_IDLE_RELEASE: Duration = Duration::from_secs(60);
+
+/// Castling right flags, in the order used by `RustChessMoveApp::castling`.
 const WHITE_KINGSIDE: usize = 0;
-#[cfg(test)]
 const WHITE_QUEENSIDE: usize = 1;
-#[cfg(test)]
 const BLACK_KINGSIDE: usize = 2;
-#[cfg(test)]
 const BLACK_QUEENSIDE: usize = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SurfaceTarget {
-    Board(Square),
-    Palette(Piece),
-    Outside,
+const PALETTE_ROLES: [Role; 6] =
+    [Role::King, Role::Queen, Role::Rook, Role::Bishop, Role::Knight, Role::Pawn];
+
+/// Square shown at visual position (`row`, `col`), counted from the top left of the board.
+fn square_at(row: usize, col: usize, flipped: bool) -> Square {
+    let (rank, file) = if flipped { (row, 7 - col) } else { (7 - row, col) };
+    Square::new((rank * 8 + file) as u32)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SurfaceButton {
-    Primary,
-    Secondary,
-}
+pub struct RustChessMoveApp {
+    // Game & Board State
+    board: Board,
+    turn: Color,
+    /// Move the ENGINE played or suggests (source, destination). It is the only thing that
+    /// gets the yellow highlight: moves made by hand never set it, and any change made
+    /// to the board by the user clears it.
+    last_move: Option<(Square, Square)>,
+    /// Castling rights the user (or the game so far) still has. A right is only
+    /// effective while the king and the rook stand on their original squares.
+    castling: [bool; 4],
+    /// En passant target square, only known right after a move made via `apply_move`.
+    ep_square: Option<Square>,
+    /// Mirrored board: White's army stands on the 8th-rank side and moves down, Black's
+    /// army stands on the 1st-rank side and moves up (like a screenshot taken from
+    /// Black's point of view). It is detected automatically from the piece placement
+    /// and can be toggled by hand. Flipping the board on screen never changes it.
+    mirrored: bool,
 
-pub(crate) struct RustChessMoveApp {
-    pub(crate) state: GameState,
-    pub(crate) flipped: bool,
-    pub(crate) board_scale_pct: u32,
-    pub(crate) think_time_secs: u64,
-    pub(crate) auto_move: bool,
-    pub(crate) engine_color: Color,
-    pub(crate) is_calculating: bool,
-    pub(crate) status_message: String,
-    pub(crate) engine_kind: EngineKind,
+    // UI & Interaction state
+    selected_square: Option<Square>,
+    dragged_piece: Option<(Piece, Option<Square>)>, // (piece, source_square: None if from palette)
+    dragged_pos: Option<Pos2>,
+    flipped: bool,
+    /// Zoom of the board and of the piece palettes, in percent (100 = `BASE_BOARD_SIZE`).
+    board_scale_pct: u32,
+
+    // Engine settings
+    think_time_secs: u64,
+    auto_move: bool,
+    engine_color: Color, // Color::Black or Color::White
+    is_calculating: bool,
+
+    // Status / Validation message
+    status_message: String,
+
+    // Engine selection
+    engine_kind: EngineKind,
     reckless_candidates: Vec<PathBuf>,
     uci_slot: UciSlot,
+
+    // Async engine search
     tt: Arc<Tt>,
     search_id: u64,
     stop_flag: Arc<AtomicBool>,
     tx: Sender<EngineResult>,
-    rx: EngineReceiver,
-}
-
-impl std::ops::Deref for RustChessMoveApp {
-    type Target = GameState;
-
-    fn deref(&self) -> &Self::Target {
-        &self.state
-    }
-}
-
-impl std::ops::DerefMut for RustChessMoveApp {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.state
-    }
+    rx: Receiver<EngineResult>,
 }
 
 impl RustChessMoveApp {
-    pub(crate) fn new() -> Self {
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         Self::with_tt(Arc::new(Tt::new(DEFAULT_TT_MB)))
     }
 
@@ -190,13 +196,22 @@ impl RustChessMoveApp {
         } else {
             EngineKind::Reckless
         };
+
         Self {
-            state: GameState::default(),
+            board: Board::default(),
+            turn: Color::White,
+            last_move: None,
+            castling: [true; 4],
+            ep_square: None,
+            mirrored: false,
+            selected_square: None,
+            dragged_piece: None,
+            dragged_pos: None,
             flipped: false,
             board_scale_pct: DEFAULT_BOARD_SCALE_PCT,
             think_time_secs: DEFAULT_THINK_TIME_SECS,
             auto_move: true,
-            engine_color: Color::Black,
+            engine_color: Color::Black, // Default: engine plays Black
             is_calculating: false,
             status_message: "RustChessMove ready. Move pieces or click 'Calculate next move'."
                 .to_string(),
@@ -207,13 +222,15 @@ impl RustChessMoveApp {
             search_id: 0,
             stop_flag: Arc::new(AtomicBool::new(false)),
             tx,
-            rx: EngineReceiver::new(rx),
+            rx,
         }
     }
 
+    /// Must be called whenever the pieces on the board change. Forgets the en
+    /// passant square and cancels a running search, whose result would be stale.
     fn board_changed(&mut self) {
         self.ep_square = None;
-        self.last_move = None;
+        self.last_move = None; // an engine highlight no longer matches the position
         if self.is_calculating {
             self.cancel_search();
             self.status_message = "Position changed: calculation cancelled.".to_string();
@@ -222,32 +239,129 @@ impl RustChessMoveApp {
 
     fn cancel_search(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        self.search_id += 1;
+        self.search_id += 1; // anything still in flight is now stale
         self.is_calculating = false;
     }
 
+    /// Lifts the piece off `sq` (if any) and ends the castling rights tied to the square.
     fn take_piece(&mut self, sq: Square) -> Option<Piece> {
         self.board_changed();
         self.note_square_vacated(sq);
-        let piece = self.board.remove_piece_at(sq);
-        self.refresh_orientation();
-        piece
+        self.board.remove_piece_at(sq)
     }
 
+    /// Puts `piece` on `sq`, replacing whatever stands there.
     fn place_piece(&mut self, sq: Square, piece: Piece) {
         self.board_changed();
         if self.board.piece_at(sq).is_some() {
             self.note_square_vacated(sq);
         }
         self.board.set_piece_at(sq, piece);
-        self.refresh_orientation();
     }
 
-    pub(crate) fn try_promote_from_palette(&mut self, target: Square, piece: Piece) -> bool {
-        if piece.role == Role::King
-            || !self.is_pawn_on_last_rank(target)
-            || self.board.piece_at(target).map(|p| p.color) != Some(piece.color)
-        {
+    /// Color whose army stands on the 1st-rank side of the board: White normally,
+    /// Black on a mirrored board.
+    fn rank1_color(&self) -> Color {
+        if self.mirrored { Color::Black } else { Color::White }
+    }
+
+    /// A mirrored board is handled as a normal one with the colors swapped (the squares
+    /// stay the same, so moves can be used on the real board unchanged). Swapping twice
+    /// gives the original back, so this converts in both directions.
+    fn swap_if_mirrored(&self, board: Board, turn: Color) -> (Board, Color) {
+        if self.mirrored { (board.into_swapped_colors(), !turn) } else { (board, turn) }
+    }
+
+    fn castling_flag(color: Color, kingside: bool) -> usize {
+        match (color, kingside) {
+            (Color::White, true) => WHITE_KINGSIDE,
+            (Color::White, false) => WHITE_QUEENSIDE,
+            (Color::Black, true) => BLACK_KINGSIDE,
+            (Color::Black, false) => BLACK_QUEENSIDE,
+        }
+    }
+
+    /// Records that a piece left (or was captured on) `sq`, which may end a castling right.
+    fn note_square_vacated(&mut self, sq: Square) {
+        let color = match sq.rank() {
+            Rank::First => self.rank1_color(),
+            Rank::Eighth => !self.rank1_color(),
+            _ => return,
+        };
+        match sq.file() {
+            File::E => {
+                self.castling[Self::castling_flag(color, true)] = false;
+                self.castling[Self::castling_flag(color, false)] = false;
+            }
+            File::H => self.castling[Self::castling_flag(color, true)] = false,
+            File::A => self.castling[Self::castling_flag(color, false)] = false,
+            _ => {}
+        }
+    }
+
+    /// Rook squares of the castling rights that are really available on the current board.
+    fn effective_castling_rights(&self) -> Bitboard {
+        let mut rights = Bitboard::EMPTY;
+        for color in Color::ALL {
+            let rank = if color == self.rank1_color() { Rank::First } else { Rank::Eighth };
+            let king_sq = Square::from_coords(File::E, rank);
+            if self.board.piece_at(king_sq) != Some(Piece { color, role: Role::King }) {
+                continue;
+            }
+            for (kingside, file) in [(true, File::H), (false, File::A)] {
+                let rook_sq = Square::from_coords(file, rank);
+                if self.castling[Self::castling_flag(color, kingside)]
+                    && self.board.piece_at(rook_sq) == Some(Piece { color, role: Role::Rook })
+                {
+                    rights.add(rook_sq);
+                }
+            }
+        }
+        rights
+    }
+
+    /// Detects a mirrored board from the piece placement: the army with the higher
+    /// average rank is the one that starts at the top. Sparse positions (endgames) give
+    /// no reliable hint, so they keep the current setting.
+    fn refresh_orientation(&mut self) {
+        let mean = |color: Color| {
+            let bb = self.board.by_color(color);
+            let sum: f32 = bb.into_iter().map(|sq| (sq as usize / 8) as f32).sum();
+            (bb.count(), sum / bb.count().max(1) as f32)
+        };
+        let (white_count, white_mean) = mean(Color::White);
+        let (black_count, black_mean) = mean(Color::Black);
+        if white_count >= 5 && black_count >= 5 && (white_mean - black_mean).abs() >= 1.5 {
+            self.mirrored = white_mean > black_mean;
+        }
+    }
+
+    /// The rank on which a pawn of `color` has reached its last rank and has to be
+    /// replaced (promoted): the side of the board opposite to where its army stands.
+    /// Normally White promotes on rank 8 and Black on rank 1; on a mirrored board it is
+    /// the other way round. Flipping the board on screen never changes it.
+    fn promotion_rank(&self, color: Color) -> Rank {
+        if color == self.rank1_color() { Rank::Eighth } else { Rank::First }
+    }
+
+    /// True when `sq` holds a pawn standing on the last rank of its own color.
+    fn is_pawn_on_last_rank(&self, sq: Square) -> bool {
+        matches!(
+            self.board.piece_at(sq),
+            Some(Piece { color, role: Role::Pawn }) if sq.rank() == self.promotion_rank(color)
+        )
+    }
+
+    /// Dropping a palette piece of the same color on a pawn that stands on its last
+    /// rank replaces that pawn. Any piece but a king is allowed, including another
+    /// pawn, and the usual palette limits do not apply (promotion may create extra
+    /// queens, rooks...). The number of pawns can only stay equal or decrease, so a
+    /// color never ends up with more than 8 pawns.
+    fn try_promote_from_palette(&mut self, target: Square, piece: Piece) -> bool {
+        if piece.role == Role::King || !self.is_pawn_on_last_rank(target) {
+            return false;
+        }
+        if self.board.piece_at(target).map(|p| p.color) != Some(piece.color) {
             return false;
         }
         self.board_changed();
@@ -259,107 +373,47 @@ impl RustChessMoveApp {
         true
     }
 
-    fn place_from_palette(&mut self, target: Square, piece: Piece) {
-        if self.try_promote_from_palette(target, piece) {
-            return;
+    /// Convert board into current shakmaty Chess position if valid
+    fn current_chess_position(&self) -> Result<Chess, String> {
+        validate_kings(&self.board)?;
+
+        if (self.board.pawns() & Bitboard::BACKRANKS).any() {
+            return Err(
+                "A pawn is on its last rank. Drag a piece from the Palette onto it to replace it."
+                    .to_string(),
+            );
         }
-        if let Err(err) = can_place_from_palette(&self.board, piece) {
-            self.status_message = format!("Error: {err}");
-        } else {
-            self.place_piece(target, piece);
-            self.status_message = format!("Placed {piece:?} on {target:?}");
+
+        let (board, turn) = self.swap_if_mirrored(self.board.clone(), self.turn);
+        let mut setup = Setup::empty();
+        setup.board = board;
+        setup.turn = turn;
+        setup.castling_rights = self.effective_castling_rights();
+        setup.ep_square = self.ep_square;
+
+        let build = |setup: Setup| setup.position::<Chess>(CastlingMode::Standard);
+
+        match build(setup.clone()) {
+            Ok(chess) => Ok(chess),
+            // A stale en passant square must never make the position unusable.
+            Err(_) if setup.ep_square.is_some() => {
+                let mut without_ep = setup;
+                without_ep.ep_square = None;
+                build(without_ep).map_err(|_| illegal_position_message())
+            }
+            Err(_) => Err(illegal_position_message()),
         }
     }
 
-    /// Apply a click or a completed drag from the board or either palette.
-    pub(crate) fn handle_surface_gesture(
-        &mut self,
-        source: SurfaceTarget,
-        destination: SurfaceTarget,
-        moved: bool,
-        button: SurfaceButton,
-    ) {
-        if button == SurfaceButton::Secondary {
-            if let SurfaceTarget::Board(square) = destination {
-                self.take_piece(square);
-                self.status_message = format!("Removed piece from {square:?}");
-            }
-            return;
-        }
-
-        if moved {
-            match (source, destination) {
-                (SurfaceTarget::Palette(piece), SurfaceTarget::Board(target)) => {
-                    self.place_from_palette(target, piece);
-                    self.selected_palette_piece = None;
-                }
-                (SurfaceTarget::Board(from), SurfaceTarget::Board(to)) => {
-                    if let Some(piece) = self.take_piece(from) {
-                        self.place_piece(to, piece);
-                        self.selected_square = None;
-                        self.status_message = format!("Moved {piece:?} from {from:?} to {to:?}");
-                    }
-                }
-                (SurfaceTarget::Board(from), SurfaceTarget::Outside) => {
-                    if let Some(piece) = self.take_piece(from) {
-                        self.selected_square = None;
-                        self.status_message = format!("Removed {piece:?} from board.");
-                    }
-                }
-                (SurfaceTarget::Palette(_), _) => {
-                    self.status_message = "Cancelled piece placement.".to_string();
-                }
-                _ => {}
-            }
-            return;
-        }
-
-        match destination {
-            SurfaceTarget::Palette(piece) => {
-                self.selected_palette_piece = Some(piece);
-                self.status_message = format!(
-                    "Selected {:?} {:?} from palette.",
-                    piece.color, piece.role
-                );
-            }
-            SurfaceTarget::Board(square) if self.selected_palette_piece.is_some() => {
-                if let Some(piece) = self.selected_palette_piece.take() {
-                    self.place_from_palette(square, piece);
-                }
-            }
-            SurfaceTarget::Board(square) => self.handle_board_click(square),
-            SurfaceTarget::Outside => {}
-        }
-    }
-
-    fn handle_board_click(&mut self, square: Square) {
-        if let Some(from) = self.selected_square {
-            if from == square {
-                self.selected_square = None;
-            } else {
-                let legal = self.current_chess_position()
-                    .map(|position| position.legal_moves())
-                    .unwrap_or_default();
-                if let Some(mv) = Self::find_legal_move(&legal, from, square) {
-                    self.apply_move(mv);
-                } else if let Some(piece) = self.take_piece(from) {
-                    self.place_piece(square, piece);
-                    self.selected_square = None;
-                    self.status_message = format!("Free move from {from:?} to {square:?}");
-                } else {
-                    self.selected_square = None;
-                }
-            }
-        } else if self.board.piece_at(square).is_some() {
-            self.selected_square = Some(square);
-        }
-    }
-
-    pub(crate) fn calculate_next_move(&mut self) {
+    /// Trigger calculation in background thread strictly when 'Calculate next move' is clicked
+    fn calculate_next_move(&mut self, ctx: &egui::Context) {
         if self.is_calculating {
             return;
         }
+
+        // Set turn strictly to engine_color for calculation
         self.turn = self.engine_color;
+
         let chess_pos = match self.current_chess_position() {
             Ok(pos) => pos,
             Err(err) => {
@@ -370,27 +424,29 @@ impl RustChessMoveApp {
 
         self.search_id += 1;
         self.stop_flag = Arc::new(AtomicBool::new(false));
+
         let search_id = self.search_id;
         let think_time = Duration::from_secs(self.think_time_secs);
-        let (tt, stop, tx) = (
-            Arc::clone(&self.tt),
-            Arc::clone(&self.stop_flag),
-            self.tx.clone(),
-        );
-        let (kind, candidates, slot) = (
-            self.engine_kind,
-            self.reckless_candidates.clone(),
-            Arc::clone(&self.uci_slot),
-        );
+        let tt = Arc::clone(&self.tt);
+        let stop = Arc::clone(&self.stop_flag);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let kind = self.engine_kind;
+        let candidates = self.reckless_candidates.clone();
+        let slot = Arc::clone(&self.uci_slot);
 
-        match std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("engine-search".into())
             .spawn(move || {
                 let mut result =
                     run_search(kind, &candidates, &slot, tt, &chess_pos, think_time, &stop);
                 result.search_id = search_id;
                 let _ = tx.send(result);
-            }) {
+                // Wake the UI up so the result shows immediately, even without mouse movement.
+                ctx.request_repaint();
+            });
+
+        match spawned {
             Ok(_) => {
                 self.is_calculating = true;
                 self.status_message = format!(
@@ -402,45 +458,33 @@ impl RustChessMoveApp {
         }
     }
 
-    pub(crate) fn stop_search(&self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
-    }
-
-    pub(crate) fn reckless_available(&self) -> bool {
-        !self.reckless_candidates.is_empty()
-    }
-
-    pub(crate) fn process_engine_messages(&mut self) {
-        while let Ok(result) = self.rx.try_recv() {
-            self.handle_engine_result(result);
-        }
-        self.release_idle_engine();
-    }
-
-    fn apply_move(&mut self, mv: Move) {
-        if let Ok(position) = self.current_chess_position()
-            && let Ok(next) = position.play(mv)
+    /// Make a move on board
+    fn apply_move(&mut self, m: Move) {
+        if let Ok(pos) = self.current_chess_position()
+            && let Ok(next_pos) = pos.play(m)
         {
-            let squares = match mv {
+            let squares = match m {
                 Move::Castle { king, rook } => [king, rook],
-                _ => [mv.from().unwrap_or(Square::A1), mv.to()],
+                _ => [m.from().unwrap_or(Square::A1), m.to()],
             };
-            for square in squares {
-                self.note_square_vacated(square);
+            for sq in squares {
+                self.note_square_vacated(sq);
             }
             self.board_changed();
-            (self.board, self.turn) = self.swap_if_mirrored(next.board().clone(), next.turn());
-            self.ep_square = next.legal_ep_square();
+            (self.board, self.turn) =
+                self.swap_if_mirrored(next_pos.board().clone(), next_pos.turn());
+            self.ep_square = next_pos.legal_ep_square();
             self.selected_square = None;
-            self.status_message = format!("Move executed: {mv}");
+            self.status_message = format!("Move executed: {m}");
         }
     }
 
+    /// Picks the legal move from `from` to `to`; promotions default to a queen.
     fn find_legal_move(legal_moves: &MoveList, from: Square, to: Square) -> Option<Move> {
         legal_moves
             .iter()
-            .filter(|mv| mv.from() == Some(from) && mv.to() == to)
-            .max_by_key(|mv| mv.promotion().map_or(0, |role| role as u8))
+            .filter(|m| m.from() == Some(from) && m.to() == to)
+            .max_by_key(|m| m.promotion().map_or(0, |r| r as u8))
             .copied()
     }
 
@@ -462,69 +506,558 @@ impl RustChessMoveApp {
         )
     }
 
-    fn format_pv(position: &Chess, pv: &[Move]) -> String {
-        let mut position = position.clone();
+    /// Principal variation in SAN (first few moves only).
+    fn format_pv(pos: &Chess, pv: &[Move]) -> String {
+        let mut pos = pos.clone();
         pv.iter()
             .take(6)
-            .map(|&mv| SanPlus::from_move_and_play_unchecked(&mut position, mv).to_string())
+            .map(|&m| SanPlus::from_move_and_play_unchecked(&mut pos, m).to_string())
             .collect::<Vec<_>>()
             .join(" ")
     }
 
-    fn handle_engine_result(&mut self, result: EngineResult) {
-        if result.search_id != self.search_id {
-            return;
+    /// Handles a finished background search.
+    fn handle_engine_result(&mut self, res: EngineResult) {
+        if res.search_id != self.search_id {
+            return; // stale: the position changed or the search was cancelled
         }
         self.is_calculating = false;
-        let Some(mv) = result.result.best_move else {
+
+        let Some(m) = res.result.best_move else {
             self.status_message = "Engine: No legal moves available or game ended!".to_string();
             return;
         };
 
-        let san = SanPlus::from_move(result.position.clone(), mv);
-        let stats = format!("{}, {}", result.engine_name, Self::describe_result(&result.result));
-        let line = Self::format_pv(&result.position, &result.result.pv);
-        let note = result.note.as_deref().map(|note| format!("\n{note}")).unwrap_or_default();
+        let san = SanPlus::from_move(res.position.clone(), m);
+        let stats = format!("{}, {}", res.engine_name, Self::describe_result(&res.result));
+        let line = Self::format_pv(&res.position, &res.result.pv);
+        let note = res.note.as_deref().map(|n| format!("\n{n}")).unwrap_or_default();
+
+        // Either play the move on the board or only suggest it; in both cases highlight it.
         if self.auto_move {
-            self.apply_move(mv);
+            self.apply_move(m);
         }
-        self.last_move = Some((mv.from().unwrap_or(Square::A1), mv.to()));
+        self.last_move = Some((m.from().unwrap_or(Square::A1), m.to()));
         self.status_message = if self.auto_move {
             format!("Engine calculated & played: {san} ({stats})\nLine: {line}{note}")
         } else {
-            format!(
-                "Engine calculated move: {san} ({stats}) (Highlighted on board)\nLine: {line}{note}"
-            )
+            format!("Engine calculated move: {san} ({stats}) (Highlighted on board)\nLine: {line}{note}")
         };
     }
 
-    fn release_idle_engine(&mut self) {
+    /// Shuts the external engine down after a long pause between searches.
+    fn release_idle_engine(&mut self, ctx: &egui::Context) {
         if self.is_calculating {
             return;
         }
         let Ok(mut slot) = self.uci_slot.try_lock() else { return };
-        if slot.as_ref().is_some_and(|engine| engine.idle_for() >= ENGINE_IDLE_RELEASE) {
-            *slot = None;
+        match slot.as_ref() {
+            Some(engine) if engine.idle_for() >= ENGINE_IDLE_RELEASE => *slot = None,
+            Some(_) => ctx.request_repaint_after(ENGINE_IDLE_RELEASE),
+            None => {}
         }
     }
 
-    pub(crate) fn board_scale(&self) -> f32 {
+    /// Returns solid piece symbol for role
+    fn role_symbol(role: Role) -> &'static str {
+        match role {
+            Role::King => "♚",
+            Role::Queen => "♛",
+            Role::Rook => "♜",
+            Role::Bishop => "♝",
+            Role::Knight => "♞",
+            Role::Pawn => "♟",
+        }
+    }
+
+    /// Draw piece with crisp filled graphics and solid White interior.
+    /// The glyph is laid out once and re-used for the outline and the fill.
+    fn draw_piece(painter: &egui::Painter, center: Pos2, piece: Piece, square_size: f32) {
+        // Whole pixel sizes keep the number of different glyph sizes (and so the memory
+        // of the font cache) small while the board is zoomed or resized.
+        let galley = painter.layout_no_wrap(
+            Self::role_symbol(piece.role).to_owned(),
+            FontId::proportional((square_size * 0.72).round()),
+            Color32::WHITE,
+        );
+        let top_left = center - galley.size() / 2.0;
+
+        let (outline_color, fill_color, offsets): (Color32, Color32, &[(f32, f32)]) =
+            if piece.color == Color::White {
+                // White Piece: black silhouette first, then white fill on top
+                (
+                    Color32::from_rgb(20, 20, 20),
+                    Color32::WHITE,
+                    &[
+                        (-1.5, 0.0),
+                        (1.5, 0.0),
+                        (0.0, -1.5),
+                        (0.0, 1.5),
+                        (-1.0, -1.0),
+                        (1.0, 1.0),
+                        (-1.0, 1.0),
+                        (1.0, -1.0),
+                    ],
+                )
+            } else {
+                // Black Piece: dark body with subtle light outline
+                (
+                    Color32::from_rgb(220, 220, 220),
+                    Color32::from_rgb(15, 15, 15),
+                    &[(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)],
+                )
+            };
+
+        for &(dx, dy) in offsets {
+            painter.galley_with_override_text_color(
+                top_left + Vec2::new(dx, dy),
+                galley.clone(),
+                outline_color,
+            );
+        }
+        painter.galley_with_override_text_color(top_left, galley, fill_color);
+    }
+
+    /// Renders piece palette with direct drag & drop support
+    fn render_palette(&mut self, ui: &mut egui::Ui, color: Color) {
+        let scale = self.board_scale();
+        ui.horizontal(|ui| {
+            ui.label(format!("{color:?} Palette: "));
+
+            // Mirror images of each other: Black pieces on light squares, White
+            // pieces on dark squares. The tile itself is the button, so there is no
+            // second rectangle drawn around the glyph.
+            let (glyph_color, tile_color) = if color == Color::White {
+                (Color32::WHITE, Color32::from_gray(40))
+            } else {
+                (Color32::BLACK, Color32::from_gray(200))
+            };
+
+            for role in PALETTE_ROLES {
+                let piece = Piece { color, role };
+                let piece_text = egui::RichText::new(Self::role_symbol(role))
+                    .font(FontId::proportional((28.0 * scale).round()))
+                    .color(glyph_color);
+
+                let piece_btn = ui.add(
+                    egui::Button::new(piece_text)
+                        .fill(tile_color)
+                        .stroke(egui::Stroke::new(1.0, Color32::from_gray(110)))
+                        .min_size(Vec2::splat(44.0 * scale))
+                        .sense(Sense::click_and_drag()),
+                );
+
+                // Direct Drag & Drop or Click from palette
+                if (piece_btn.drag_started()
+                    || piece_btn.clicked()
+                    || piece_btn.is_pointer_button_down_on())
+                    && self.dragged_piece.is_none()
+                {
+                    self.dragged_piece = Some((piece, None));
+                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                        self.dragged_pos = Some(pos);
+                    }
+                    self.status_message = format!(
+                        "Dragging {:?} {:?} from palette.",
+                        piece.color, piece.role
+                    );
+                }
+            }
+
+            if let Some((p, None)) = self.dragged_piece
+                && p.color == color
+                && ui.button("X Cancel").clicked()
+            {
+                self.dragged_piece = None;
+            }
+        });
+    }
+
+    /// Zoom factor of the board and palettes (1.0 = `BASE_BOARD_SIZE`).
+    fn board_scale(&self) -> f32 {
         self.board_scale_pct.clamp(MIN_BOARD_SCALE_PCT, MAX_BOARD_SCALE_PCT) as f32 / 100.0
     }
 
-    pub(crate) fn reset_board(&mut self) {
+    /// Mouse input on the board: picking up, dropping, clicking and clearing pieces.
+    fn handle_board_input(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        hovered_square: Option<Square>,
+        legal_moves: &MoveList,
+    ) {
+        // Drag start on board square
+        if response.drag_started()
+            && let Some(clicked_sq) = hovered_square
+            && let Some(piece) = self.board.piece_at(clicked_sq)
+        {
+            self.take_piece(clicked_sq);
+            self.dragged_piece = Some((piece, Some(clicked_sq)));
+            self.selected_square = None;
+        }
+
+        // Drag release
+        if ui.input(|i| i.pointer.any_released())
+            && let Some((piece, src_sq)) = self.dragged_piece.take()
+        {
+            match (hovered_square, src_sq) {
+                // Palette piece dropped on the board: check palette limits
+                (Some(target_sq), None) => {
+                    if self.try_promote_from_palette(target_sq, piece) {
+                        // Pawn on its last rank replaced, nothing else to do
+                    } else if let Err(err) = can_place_from_palette(&self.board, piece) {
+                        self.status_message = format!("Error: {err}");
+                    } else {
+                        self.place_piece(target_sq, piece);
+                        self.status_message = format!("Placed {piece:?} on {target_sq:?}");
+                    }
+                }
+                // Freely place/reposition piece on board square
+                (Some(target_sq), Some(from_sq)) => {
+                    self.place_piece(target_sq, piece);
+                    self.status_message =
+                        format!("Moved {piece:?} from {from_sq:?} to {target_sq:?}");
+                }
+                // Released OFF-BOARD: Remove piece permanently!
+                (None, Some(_)) => {
+                    self.status_message = format!("Removed {piece:?} from board.");
+                }
+                (None, None) => {
+                    self.status_message = "Cancelled piece placement.".to_string();
+                }
+            }
+        }
+
+        // Regular clicks (Select / Move)
+        if response.clicked()
+            && let Some(clicked_sq) = hovered_square
+        {
+            if let Some(sel_sq) = self.selected_square {
+                if sel_sq == clicked_sq {
+                    self.selected_square = None;
+                } else if let Some(found_move) =
+                    Self::find_legal_move(legal_moves, sel_sq, clicked_sq)
+                {
+                    // Legal move
+                    self.apply_move(found_move);
+                } else if let Some(piece) = self.board.piece_at(sel_sq) {
+                    // Move freely to square
+                    self.take_piece(sel_sq);
+                    self.place_piece(clicked_sq, piece);
+                    self.selected_square = None;
+                    self.status_message = format!("Free move from {sel_sq:?} to {clicked_sq:?}");
+                } else {
+                    self.selected_square = None;
+                }
+            } else if self.board.piece_at(clicked_sq).is_some() {
+                self.selected_square = Some(clicked_sq);
+            }
+        }
+
+        // Secondary click / Right click to clear square
+        if response.secondary_clicked()
+            && let Some(clicked_sq) = hovered_square
+        {
+            self.take_piece(clicked_sq);
+            self.status_message = format!("Removed piece from {clicked_sq:?}");
+        }
+    }
+
+    /// Render 8x8 Chess Board. Its size comes only from the zoom slider.
+    fn render_board(&mut self, ui: &mut egui::Ui) {
+        let board_size = BASE_BOARD_SIZE * self.board_scale();
+        let (response, painter) =
+            ui.allocate_painter(Vec2::splat(board_size), Sense::click_and_drag());
+        let board_rect = response.rect;
+        let square_size = board_size / 8.0;
+        let flipped = self.flipped;
+
+        // Legal moves are only needed while a piece is selected (hints and the second click).
+        let legal_moves = match self.selected_square {
+            Some(_) => self
+                .current_chess_position()
+                .map(|pos| pos.legal_moves())
+                .unwrap_or_default(),
+            None => MoveList::new(),
+        };
+        let legal_dests_for_selected = self.selected_square.map_or(Bitboard::EMPTY, |sel_sq| {
+            legal_moves.iter().filter(|m| m.from() == Some(sel_sq)).map(|m| m.to()).collect()
+        });
+
+        // Pointer position; fall back to the last known one when it left the window.
+        let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
+        if let Some(pos) = pointer_pos {
+            self.dragged_pos = Some(pos);
+        }
+
+        let hovered_square = pointer_pos.and_then(|pos| {
+            if !board_rect.contains(pos) {
+                return None;
+            }
+            let col = ((pos.x - board_rect.min.x) / square_size).floor() as usize;
+            let row = ((pos.y - board_rect.min.y) / square_size).floor() as usize;
+            (col < 8 && row < 8).then(|| square_at(row, col, flipped))
+        });
+
+        self.handle_board_input(ui, &response, hovered_square, &legal_moves);
+
+        // Colors
+        let light_square_color = Color32::from_rgb(240, 217, 181);
+        let dark_square_color = Color32::from_rgb(181, 136, 99);
+        let highlight_move_color = Color32::from_rgba_unmultiplied(205, 210, 106, 180);
+        let selected_square_color = Color32::from_rgba_unmultiplied(100, 110, 255, 180);
+        let legal_hint_color = Color32::from_rgba_unmultiplied(40, 180, 40, 180);
+        let last_rank_color = Color32::from_rgba_unmultiplied(235, 120, 40, 150);
+
+        // Render board grid
+        for row in 0..8 {
+            for col in 0..8 {
+                let sq = square_at(row, col, flipped);
+                let sq_color =
+                    if (row + col) % 2 == 0 { light_square_color } else { dark_square_color };
+                let sq_min = board_rect.min + Vec2::new(col as f32, row as f32) * square_size;
+                let sq_rect = Rect::from_min_size(sq_min, Vec2::splat(square_size));
+
+                painter.rect_filled(sq_rect, 0.0, sq_color);
+
+                // Highlights: last engine move (source & destination), selection, and a
+                // pawn on its last rank, which waits to be replaced from the Palette
+                let highlight = if self.last_move.is_some_and(|(from, to)| sq == from || sq == to) {
+                    Some(highlight_move_color)
+                } else {
+                    None
+                };
+                for color in [
+                    highlight,
+                    (self.selected_square == Some(sq)).then_some(selected_square_color),
+                    self.is_pawn_on_last_rank(sq).then_some(last_rank_color),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    painter.rect_filled(sq_rect, 0.0, color);
+                }
+
+                // Legal destination hint
+                if legal_dests_for_selected.contains(sq) {
+                    painter.circle_filled(sq_rect.center(), square_size * 0.18, legal_hint_color);
+                }
+
+                if let Some(piece) = self.board.piece_at(sq) {
+                    Self::draw_piece(&painter, sq_rect.center(), piece, square_size);
+                }
+
+                // Coordinate annotations on board edges
+                if col == 0 {
+                    painter.text(
+                        sq_rect.min + Vec2::splat(4.0),
+                        Align2::LEFT_TOP,
+                        sq.rank().char(),
+                        FontId::proportional(12.0),
+                        Color32::GRAY,
+                    );
+                }
+                if row == 7 {
+                    painter.text(
+                        sq_rect.max - Vec2::new(10.0, 14.0),
+                        Align2::LEFT_TOP,
+                        sq.file().char(),
+                        FontId::proportional(12.0),
+                        Color32::GRAY,
+                    );
+                }
+            }
+        }
+
+        // Render dragged piece at cursor position if currently dragging
+        if let Some((drag_piece, _)) = self.dragged_piece
+            && let Some(pos) = self.dragged_pos
+        {
+            Self::draw_piece(&painter, pos, drag_piece, square_size * 1.1);
+        }
+    }
+
+    fn reset_board(&mut self) {
         if self.is_calculating {
             self.cancel_search();
         }
-        self.state = GameState::default();
+        self.board = Board::default();
+        self.turn = Color::White;
+        self.last_move = None;
+        self.selected_square = None;
+        self.castling = [true; 4];
+        self.ep_square = None;
+        self.mirrored = false;
         self.status_message = "Board reset to initial position.".to_string();
     }
+
+    /// The "Options & Controls" panel and the status box.
+    fn render_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.group(|ui| {
+                ui.heading("Options & Controls");
+                ui.separator();
+
+                // Thinking time slider (1 to 30 seconds)
+                ui.horizontal(|ui| {
+                    ui.label("Thinking time (seconds):");
+                    ui.add(egui::Slider::new(&mut self.think_time_secs, 1..=30));
+                });
+
+                ui.add_space(5.0);
+                ui.checkbox(&mut self.auto_move, "Move automatically");
+                ui.add_space(10.0);
+
+                // Engine side selector (Black or White)
+                ui.horizontal(|ui| {
+                    ui.label("Engine plays as:");
+                    ui.radio_value(&mut self.engine_color, Color::Black, "Black");
+                    ui.radio_value(&mut self.engine_color, Color::White, "White");
+                });
+
+                ui.add_space(10.0);
+
+                // Which engine calculates the moves
+                ui.horizontal(|ui| {
+                    ui.label("Engine:");
+                    ui.add_enabled_ui(!self.reckless_candidates.is_empty(), |ui| {
+                        ui.radio_value(&mut self.engine_kind, EngineKind::Reckless, "Reckless");
+                    });
+                    ui.radio_value(&mut self.engine_kind, EngineKind::Builtin, "Built-in");
+                });
+                if self.reckless_candidates.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "Reckless not found next to the program: using the built-in engine.",
+                        )
+                        .small(),
+                    );
+                }
+
+                ui.add_space(10.0);
+
+                // Zoom of the board and of the White / Black palettes
+                ui.horizontal(|ui| {
+                    ui.label("Board & palette size:");
+                    ui.add(
+                        egui::Slider::new(
+                            &mut self.board_scale_pct,
+                            MIN_BOARD_SCALE_PCT..=MAX_BOARD_SCALE_PCT,
+                        )
+                        .step_by(BOARD_SCALE_STEP_PCT)
+                        .suffix(" %"),
+                    );
+                    if ui.small_button("Reset").clicked() {
+                        self.board_scale_pct = DEFAULT_BOARD_SCALE_PCT;
+                    }
+                });
+
+                ui.add_space(15.0);
+
+                if ui
+                    .add_enabled(
+                        !self.is_calculating,
+                        egui::Button::new("♟ Calculate next move").min_size(Vec2::new(200.0, 40.0)),
+                    )
+                    .clicked()
+                {
+                    self.calculate_next_move(ctx);
+                }
+
+                // Stop button: ends the search early and keeps the best move so far
+                if self.is_calculating
+                    && ui
+                        .add(egui::Button::new("Stop").min_size(Vec2::new(200.0, 24.0)))
+                        .clicked()
+                {
+                    self.stop_flag.store(true, Ordering::Relaxed);
+                }
+
+                ui.add_space(15.0);
+
+                if ui
+                    .add(egui::Button::new("🔄 Flip Board").min_size(Vec2::new(200.0, 32.0)))
+                    .clicked()
+                {
+                    self.flipped = !self.flipped;
+                }
+
+                ui.add_space(5.0);
+
+                if ui
+                    .add(egui::Button::new("Reset Board").min_size(Vec2::new(200.0, 32.0)))
+                    .clicked()
+                {
+                    self.reset_board();
+                }
+            });
+
+            ui.add_space(10.0);
+
+            ui.group(|ui| {
+                ui.label(egui::RichText::new("Status / Info:").strong());
+                ui.label(&self.status_message);
+                if self.is_calculating {
+                    ui.spinner();
+                }
+            });
+        });
+    }
+}
+
+fn illegal_position_message() -> String {
+    "Illegal position on chess board! Check piece placements or invalid checks.".to_string()
 }
 
 impl Drop for RustChessMoveApp {
     fn drop(&mut self) {
+        // Make sure the external engine process does not outlive the program.
         self.stop_flag.store(true, Ordering::Relaxed);
-        *self.uci_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut guard = self.uci_slot.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+}
+
+impl eframe::App for RustChessMoveApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Handle incoming background engine calculation results
+        let mut got_result = false;
+        while let Ok(res) = self.rx.try_recv() {
+            self.handle_engine_result(res);
+            got_result = true;
+        }
+        if got_result {
+            ctx.request_repaint();
+        }
+        self.release_idle_engine(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.refresh_orientation();
+
+        // The controls live in a panel of fixed width, so they never move while the board
+        // is being zoomed (a slider that moves under the mouse feeds back into itself).
+        egui::Panel::right("controls")
+            .resizable(false)
+            .exact_size(SIDE_PANEL_WIDTH)
+            .show(ui, |ui| self.render_controls(ui, &ctx));
+
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.heading("RustChessMove");
+            ui.separator();
+
+            // The board can be larger than the window: scroll instead of clipping.
+            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                // Top piece palette (Black if not flipped, White if flipped)
+                let top_color = if self.flipped { Color::White } else { Color::Black };
+                self.render_palette(ui, top_color);
+                ui.add_space(5.0);
+                self.render_board(ui);
+                ui.add_space(5.0);
+                self.render_palette(ui, !top_color);
+            });
+        });
     }
 }
 
@@ -563,7 +1096,7 @@ mod tests {
             app.auto_move = auto;
             app.think_time_secs = 1;
             app.engine_color = Color::White;
-            app.calculate_next_move();
+            app.calculate_next_move(&egui::Context::default());
             let res = app.rx.recv_timeout(Duration::from_secs(10)).expect("engine result");
             let m = res.result.best_move.expect("a move");
             app.handle_engine_result(res);
@@ -869,7 +1402,7 @@ mod tests {
         let mut app = mirrored_start();
         app.engine_color = Color::Black;
         app.think_time_secs = 1;
-        app.calculate_next_move();
+        app.calculate_next_move(&egui::Context::default());
         let res = app.rx.recv_timeout(Duration::from_secs(10)).expect("engine result");
         let m = res.result.best_move.expect("a move");
         // Black's army is at the bottom, so its first move starts on rank 1 or 2
@@ -885,7 +1418,7 @@ mod tests {
         app.reckless_candidates = vec![PathBuf::from("/definitely/not/here/reckless")];
         app.think_time_secs = 1;
         app.engine_color = Color::White;
-        app.calculate_next_move();
+        app.calculate_next_move(&egui::Context::default());
         let res = app.rx.recv_timeout(Duration::from_secs(15)).expect("engine result");
         assert_eq!(res.engine_name, "Built-in engine");
         assert!(res.note.is_some());
@@ -903,10 +1436,11 @@ mod tests {
         app.reckless_candidates = candidates;
         app.think_time_secs = 1;
         app.engine_color = Color::White;
+        let ctx = egui::Context::default();
 
         // Two searches in a row reuse the same engine process.
         for _ in 0..2 {
-            app.calculate_next_move();
+            app.calculate_next_move(&ctx);
             let res = app.rx.recv_timeout(Duration::from_secs(20)).expect("engine result");
             assert!(res.engine_name.contains("Reckless"), "engine: {}", res.engine_name);
             assert!(res.note.is_none());
@@ -928,7 +1462,7 @@ mod tests {
         app.reckless_candidates = candidates;
         app.engine_color = Color::Black;
         app.think_time_secs = 1;
-        app.calculate_next_move();
+        app.calculate_next_move(&egui::Context::default());
         let res = app.rx.recv_timeout(Duration::from_secs(20)).expect("engine result");
         let m = res.result.best_move.expect("a move");
         assert!(matches!(m.from().unwrap().rank(), Rank::First | Rank::Second));
@@ -975,8 +1509,9 @@ mod tests {
     fn test_engine_round_trip_through_channel() {
         let mut app = test_app();
         app.think_time_secs = 1;
+        let ctx = egui::Context::default();
         app.engine_color = Color::White;
-        app.calculate_next_move();
+        app.calculate_next_move(&ctx);
         assert!(app.is_calculating);
         let res = app.rx.recv_timeout(Duration::from_secs(10)).expect("engine result");
         app.handle_engine_result(res);
