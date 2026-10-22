@@ -68,10 +68,10 @@ jobs:
         shell: pwsh
         env:
           RUSTCHESSMOVE_RECKLESS: ${{ github.workspace }}\dist\reckless-windows-generic.exe
-        run: cargo test --release --locked --verbose
+        run: cargo test --release --verbose
 
       - name: Build Release Binary
-        run: cargo build --release --locked --verbose
+        run: cargo build --release --verbose
 
       - name: Add RustChessMove executable to distribution
         shell: pwsh

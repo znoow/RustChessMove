@@ -4,7 +4,9 @@
 
 mod app;
 mod engine;
+mod game_state;
 mod uci_engine;
+mod ui;
 
 use app::RustChessMoveApp;
 
@@ -48,26 +50,14 @@ fn report_error(message: &str) {
     eprintln!("{message}");
 }
 
-fn main() -> eframe::Result<()> {
+fn main() -> Result<(), xilem::winit::error::EventLoopError> {
     // The release profile uses `panic = "abort"`; without this hook a crash
     // would close the window with no explanation at all.
     std::panic::set_hook(Box::new(|info| {
         report_error(&format!("RustChessMove crashed:\n\n{info}"));
     }));
 
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 680.0])
-            .with_min_inner_size([750.0, 580.0])
-            .with_title("RustChessMove"),
-        ..Default::default()
-    };
-
-    let result = eframe::run_native(
-        "RustChessMove",
-        native_options,
-        Box::new(|cc| Ok(Box::new(RustChessMoveApp::new(cc)))),
-    );
+    let result = ui::run(RustChessMoveApp::new());
 
     if let Err(err) = &result {
         report_error(&format!("RustChessMove could not start:\n\n{err}"));
