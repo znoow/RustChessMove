@@ -15,7 +15,7 @@
 //!   insufficient material
 
 use shakmaty::zobrist::{Zobrist64, ZobristValue};
-use shakmaty::{Board, Chess, Color, EnPassantMode, Move, Piece, Position, Role, Square};
+use shakmaty::{Board, Chess, Color, EnPassantMode, Move, Position, Role, Square};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -123,23 +123,10 @@ const KING_EG_PST: [i32; 64] = [
     -50,-30,-30,-30,-30,-30,-30,-50,
 ];
 
-/// Indexed by `role_index` (Pawn, Knight, Bishop, Rook, Queen, King).
-const MG_PST: [&[i32; 64]; 6] = [
-    &PAWN_PST,
-    &KNIGHT_PST,
-    &BISHOP_PST,
-    &ROOK_PST,
-    &QUEEN_PST,
-    &KING_MG_PST,
-];
-const EG_PST: [&[i32; 64]; 6] = [
-    &PAWN_PST,
-    &KNIGHT_PST,
-    &BISHOP_PST,
-    &ROOK_PST,
-    &QUEEN_PST,
-    &KING_EG_PST,
-];
+/// Indexed by `role_index` (Pawn, Knight, Bishop, Rook, Queen, King). The king uses
+/// `KING_MG_PST` here and `KING_EG_PST` in the endgame; every other piece has one table.
+const PST: [&[i32; 64]; 6] =
+    [&PAWN_PST, &KNIGHT_PST, &BISHOP_PST, &ROOK_PST, &QUEEN_PST, &KING_MG_PST];
 
 /// Material values in centipawns (middlegame / endgame).
 const MG_VALUE: [i32; 6] = [100, 320, 330, 500, 900, 0];
@@ -160,15 +147,15 @@ const ROOK_OPEN_FILE: i32 = 20;
 const ROOK_SEMI_OPEN_FILE: i32 = 10;
 const TEMPO_BONUS: i32 = 10;
 
+const fn file_mask(file: usize) -> u64 {
+    0x0101_0101_0101_0101 << file
+}
+
 const FILE_MASKS: [u64; 8] = {
     let mut masks = [0u64; 8];
     let mut f = 0;
     while f < 8 {
-        let mut r = 0;
-        while r < 8 {
-            masks[f] |= 1u64 << (r * 8 + f);
-            r += 1;
-        }
+        masks[f] = file_mask(f);
         f += 1;
     }
     masks
@@ -178,12 +165,8 @@ const ADJACENT_FILE_MASKS: [u64; 8] = {
     let mut masks = [0u64; 8];
     let mut f = 0;
     while f < 8 {
-        if f > 0 {
-            masks[f] |= FILE_MASKS[f - 1];
-        }
-        if f < 7 {
-            masks[f] |= FILE_MASKS[f + 1];
-        }
+        masks[f] =
+            (if f > 0 { file_mask(f - 1) } else { 0 }) | (if f < 7 { file_mask(f + 1) } else { 0 });
         f += 1;
     }
     masks
@@ -195,36 +178,14 @@ const PASSED_MASKS: [[u64; 64]; 2] = {
     let mut masks = [[0u64; 64]; 2];
     let mut sq = 0;
     while sq < 64 {
-        let file = sq % 8;
+        let span = FILE_MASKS[sq % 8] | ADJACENT_FILE_MASKS[sq % 8];
         let rank = sq / 8;
-        let file_span = FILE_MASKS[file] | ADJACENT_FILE_MASKS[file];
-        let mut front_white = 0u64;
-        let mut r = rank + 1;
-        while r < 8 {
-            front_white |= 0xFFu64 << (r * 8);
-            r += 1;
-        }
-        let mut front_black = 0u64;
-        let mut r = 0;
-        while r < rank {
-            front_black |= 0xFFu64 << (r * 8);
-            r += 1;
-        }
-        masks[0][sq] = file_span & front_white;
-        masks[1][sq] = file_span & front_black;
+        masks[0][sq] = if rank < 7 { span & (!0u64 << (8 * (rank + 1))) } else { 0 };
+        masks[1][sq] = span & ((1u64 << (8 * rank)) - 1);
         sq += 1;
     }
     masks
 };
-
-const ROLES: [Role; 6] = [
-    Role::Pawn,
-    Role::Knight,
-    Role::Bishop,
-    Role::Rook,
-    Role::Queen,
-    Role::King,
-];
 
 #[inline]
 fn role_index(role: Role) -> usize {
@@ -241,42 +202,6 @@ fn pst_index(sq: Square, color: Color) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Validation helpers used by the UI
-// ---------------------------------------------------------------------------
-
-/// Both sides must have exactly one king.
-pub fn validate_kings(board: &Board) -> Result<(), String> {
-    for (color, name) in [(Color::White, "White"), (Color::Black, "Black")] {
-        match board.by_piece(Piece { color, role: Role::King }).count() {
-            0 => return Err(format!("Position must have exactly 1 {name} King!")),
-            1 => {}
-            _ => return Err(format!("Multiple {name} Kings on board!")),
-        }
-    }
-    Ok(())
-}
-
-/// Checks whether placing a piece from the palette stays within the manual placement limits.
-pub fn can_place_from_palette(board: &Board, piece: Piece) -> Result<(), String> {
-    let (max_allowed, plural) = match piece.role {
-        Role::King => (1, "kings"),
-        Role::Queen => (1, "queens"),
-        Role::Rook => (2, "rooks"),
-        Role::Bishop => (2, "bishops"),
-        Role::Knight => (2, "knights"),
-        Role::Pawn => (8, "pawns"),
-    };
-    if board.by_piece(piece).count() < max_allowed {
-        return Ok(());
-    }
-    Err(if piece.role == Role::King {
-        format!("Multiple {:?} Kings on board!", piece.color)
-    } else {
-        format!("Too many {plural} from palette for {:?}", piece.color)
-    })
-}
-
-// ---------------------------------------------------------------------------
 // Static evaluation
 // ---------------------------------------------------------------------------
 
@@ -287,10 +212,7 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
     let mut eg = 0;
     let mut phase = 0;
 
-    let pawns = [
-        u64::from(board.by_piece(Piece { color: Color::White, role: Role::Pawn })),
-        u64::from(board.by_piece(Piece { color: Color::Black, role: Role::Pawn })),
-    ];
+    let pawns = Color::ALL.map(|color| u64::from(board.by_piece(Role::Pawn.of(color))));
 
     for color in Color::ALL {
         let (sign, ci) = match color {
@@ -303,16 +225,17 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
         let mut side_mg = 0;
         let mut side_eg = 0;
 
-        for role in ROLES {
+        for role in Role::ALL {
             let ri = role_index(role);
-            let bb = board.by_piece(Piece { color, role });
+            let bb = board.by_piece(role.of(color));
             let count = bb.count() as i32;
             phase += PHASE_WEIGHT[ri] * count;
 
             for sq in bb {
                 let idx = pst_index(sq, color);
-                side_mg += MG_VALUE[ri] + MG_PST[ri][idx];
-                side_eg += EG_VALUE[ri] + EG_PST[ri][idx];
+                side_mg += MG_VALUE[ri] + PST[ri][idx];
+                side_eg +=
+                    EG_VALUE[ri] + if role == Role::King { KING_EG_PST[idx] } else { PST[ri][idx] };
 
                 match role {
                     Role::Pawn => {
@@ -396,6 +319,13 @@ fn hash_position(pos: &Chess) -> u64 {
 }
 
 #[inline]
+fn child_of(pos: &Chess, m: Move) -> Chess {
+    let mut child = pos.clone();
+    child.play_unchecked(m);
+    child
+}
+
+#[inline]
 fn hash_after(parent: &Chess, parent_hash: u64, m: Move, child: &Chess) -> u64 {
     match parent.update_zobrist_hash::<Zobrist64>(Zobrist64(parent_hash), m, EP_MODE) {
         Some(h) => h.0,
@@ -427,7 +357,7 @@ struct TtSlot {
 
 /// Shared transposition table. Safe to use from many threads at once.
 pub struct Tt {
-    slots: Vec<TtSlot>,
+    slots: Box<[TtSlot]>,
     mask: usize,
     age: AtomicU8,
 }
@@ -437,17 +367,18 @@ impl Tt {
     pub fn new(megabytes: usize) -> Self {
         let slot_size = std::mem::size_of::<TtSlot>();
         let wanted = ((megabytes.max(1) * 1024 * 1024) / slot_size).max(1024);
-        let len = if wanted.is_power_of_two() {
-            wanted
-        } else {
-            wanted.next_power_of_two() / 2
+        let len = if wanted.is_power_of_two() { wanted } else { wanted.next_power_of_two() / 2 };
+        // SAFETY: an all-zero `TtSlot` (two zero `AtomicU64`s) is a valid value. The memory comes
+        // straight from the zeroing allocator, so the operating system only commits the pages
+        // the search actually touches instead of the whole table at start-up.
+        let slots = unsafe {
+            let layout = std::alloc::Layout::array::<TtSlot>(len).expect("hash table too large");
+            let ptr = std::alloc::alloc_zeroed(layout).cast::<TtSlot>();
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len))
         };
-        let slots = std::iter::repeat_with(|| TtSlot {
-            key: AtomicU64::new(0),
-            data: AtomicU64::new(0),
-        })
-        .take(len)
-        .collect();
         Self { slots, mask: len - 1, age: AtomicU8::new(0) }
     }
 
@@ -595,9 +526,11 @@ impl SearchResult {
 
 struct SharedSearch<'a> {
     tt: &'a Tt,
+    /// The caller's stop request. The search only reads it.
     stop: &'a AtomicBool,
+    /// Set by the main thread when it finishes (or by anyone at the deadline): ends the helpers.
+    done: AtomicBool,
     deadline: Instant,
-    total_nodes: AtomicU64,
 }
 
 struct Searcher<'a> {
@@ -633,16 +566,25 @@ impl<'a> Searcher<'a> {
         }
     }
 
+    /// Counts a node and, every 2048 nodes, checks the stop conditions.
+    /// Returns true once the search has to unwind.
     #[inline]
-    fn tick(&mut self) {
-        self.nodes += 1;
-        if self.nodes & 2047 == 0
-            && (self.shared.stop.load(Ordering::Relaxed)
-                || Instant::now() >= self.shared.deadline)
-        {
-            self.shared.stop.store(true, Ordering::Relaxed);
-            self.stopped = true;
+    fn should_stop(&mut self) -> bool {
+        if self.stopped {
+            return true;
         }
+        self.nodes += 1;
+        if self.nodes & 2047 == 0 {
+            let shared = self.shared;
+            if shared.stop.load(Ordering::Relaxed)
+                || shared.done.load(Ordering::Relaxed)
+                || Instant::now() >= shared.deadline
+            {
+                shared.done.store(true, Ordering::Relaxed);
+                self.stopped = true;
+            }
+        }
+        self.stopped
     }
 
     #[inline]
@@ -704,11 +646,7 @@ impl<'a> Searcher<'a> {
     }
 
     fn qsearch(&mut self, pos: &Chess, mut alpha: i32, beta: i32, ply: usize) -> i32 {
-        if self.stopped {
-            return 0;
-        }
-        self.tick();
-        if self.stopped {
+        if self.should_stop() {
             return 0;
         }
 
@@ -762,8 +700,7 @@ impl<'a> Searcher<'a> {
                 }
             }
 
-            let mut child = pos.clone();
-            child.play_unchecked(m);
+            let child = child_of(pos, m);
             let score = -self.qsearch(&child, -beta, -alpha, ply + 1);
             if self.stopped {
                 return 0;
@@ -794,11 +731,7 @@ impl<'a> Searcher<'a> {
         ply: usize,
         allow_null: bool,
     ) -> i32 {
-        if self.stopped {
-            return 0;
-        }
-        self.tick();
-        if self.stopped {
+        if self.should_stop() {
             return 0;
         }
 
@@ -917,8 +850,7 @@ impl<'a> Searcher<'a> {
 
             let is_quiet = !m.is_capture() && !m.is_promotion();
 
-            let mut child = pos.clone();
-            child.play_unchecked(m);
+            let child = child_of(pos, m);
             let gives_check = child.is_check();
 
             if !is_pv && !in_check && !gives_check && is_quiet && searched > 0 && best > -MATE_BOUND
@@ -959,7 +891,15 @@ impl<'a> Searcher<'a> {
                     true,
                 );
                 if s > alpha && reduction > 0 {
-                    s = -self.search(&child, child_hash, new_depth, -alpha - 1, -alpha, ply + 1, true);
+                    s = -self.search(
+                        &child,
+                        child_hash,
+                        new_depth,
+                        -alpha - 1,
+                        -alpha,
+                        ply + 1,
+                        true,
+                    );
                 }
                 if s > alpha && s < beta {
                     s = -self.search(&child, child_hash, new_depth, -beta, -alpha, ply + 1, true);
@@ -1009,25 +949,26 @@ impl<'a> Searcher<'a> {
         } else {
             BOUND_UPPER
         };
-        self.shared
-            .tt
-            .store(hash, best_move, score_to_tt(best, ply), depth, bound);
+        self.shared.tt.store(hash, best_move, score_to_tt(best, ply), depth, bound);
 
         best
     }
 
     /// Iterative deepening at the root. Returns the best move found, its score
     /// and the last fully searched depth.
-    fn iterate(&mut self, root: &Chess, root_hash: u64, max_depth: i32) -> (Option<Move>, i32, i32) {
+    fn iterate(
+        &mut self,
+        root: &Chess,
+        root_hash: u64,
+        max_depth: i32,
+    ) -> (Option<Move>, i32, i32) {
         let legal = root.legal_moves();
         if legal.is_empty() {
             return (None, 0, 0);
         }
 
-        let mut root_moves: Vec<(Move, i32)> = legal
-            .iter()
-            .map(|&m| (m, self.score_move(root, m, 0, MAX_PLY)))
-            .collect();
+        let mut root_moves: Vec<(Move, i32)> =
+            legal.iter().map(|&m| (m, self.score_move(root, m, 0, MAX_PLY))).collect();
         root_moves.sort_by_key(|&(_, s)| -s);
 
         let mut best_move = root_moves[0].0;
@@ -1050,8 +991,7 @@ impl<'a> Searcher<'a> {
 
             for idx in 0..root_moves.len() {
                 let m = root_moves[idx].0;
-                let mut child = root.clone();
-                child.play_unchecked(m);
+                let child = child_of(root, m);
                 let child_hash = hash_after(root, root_hash, m, &child);
                 self.path.push(child_hash);
 
@@ -1122,10 +1062,7 @@ pub const DEFAULT_TT_MB: usize = 64;
 
 /// Number of search threads to use by default (leaves one core to the UI).
 pub fn default_thread_count() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .saturating_sub(1)
-        .clamp(1, 8)
+    std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, 8)
 }
 
 impl ChessEngine {
@@ -1142,71 +1079,43 @@ impl ChessEngine {
         let start = Instant::now();
 
         self.tt.new_search();
-        // The helper threads are stopped through a private flag so that a
-        // finished search never leaves the caller's flag in a changed state.
-        let local_stop = AtomicBool::new(false);
         let shared = SharedSearch {
             tt: &self.tt,
-            stop: &local_stop,
+            stop,
+            done: AtomicBool::new(false),
             deadline: start + self.max_think_time,
-            total_nodes: AtomicU64::new(0),
         };
         let root_hash = hash_position(pos);
-        let threads = self.threads;
 
-        let (best_move, score, depth, main_nodes) = std::thread::scope(|scope| {
-            for id in 1..threads {
-                let shared = &shared;
-                std::thread::Builder::new()
-                    .name(format!("engine-helper-{id}"))
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn_scoped(scope, move || {
-                        let mut s = Searcher::new(shared, id);
-                        s.iterate(pos, root_hash, MAX_DEPTH);
-                        shared.total_nodes.fetch_add(s.nodes, Ordering::Relaxed);
-                    })
-                    .expect("failed to spawn engine helper thread");
-            }
-
-            // Forward the caller's stop request to the private flag.
-            let watcher = {
-                let shared = &shared;
-                std::thread::Builder::new()
-                    .name("engine-watch".into())
-                    .spawn_scoped(scope, move || {
-                        while !shared.stop.load(Ordering::Relaxed) {
-                            if stop.load(Ordering::Relaxed) {
-                                shared.stop.store(true, Ordering::Relaxed);
-                                break;
+        // Thread 0 is the main one: when it finishes, the helpers are told to stop too.
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..self.threads)
+                .map(|id| {
+                    let shared = &shared;
+                    std::thread::Builder::new()
+                        .name(format!("engine-{id}"))
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let mut searcher = Searcher::new(shared, id);
+                            let found = searcher.iterate(pos, root_hash, MAX_DEPTH);
+                            if id == 0 {
+                                shared.done.store(true, Ordering::Relaxed);
                             }
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                    })
-                    .expect("failed to spawn engine watcher thread")
-            };
-
-            let main = std::thread::Builder::new()
-                .name("engine-main".into())
-                .stack_size(8 * 1024 * 1024)
-                .spawn_scoped(scope, || {
-                    let mut s = Searcher::new(&shared, 0);
-                    let (m, sc, d) = s.iterate(pos, root_hash, MAX_DEPTH);
-                    // Tell helpers (and the watcher) to stop as soon as the main search is done.
-                    shared.stop.store(true, Ordering::Relaxed);
-                    (m, sc, d, s.nodes)
+                            (found, searcher.nodes)
+                        })
+                        .expect("failed to spawn engine thread")
                 })
-                .expect("failed to spawn engine main thread");
-
-            let result = main.join().expect("engine main thread panicked");
-            let _ = watcher.join();
-            result
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("engine thread panicked"))
+                .collect::<Vec<_>>()
         });
 
-        let nodes = shared.total_nodes.load(Ordering::Relaxed) + main_nodes;
+        let ((best_move, score, depth), _) = results[0];
+        let nodes = results.iter().map(|&(_, n)| n).sum();
         let best_move = best_move.or_else(|| pos.legal_moves().first().copied());
-        let pv = best_move
-            .map(|m| extract_pv(&self.tt, pos, m, root_hash))
-            .unwrap_or_default();
+        let pv = best_move.map(|m| extract_pv(&self.tt, pos, m, root_hash)).unwrap_or_default();
 
         SearchResult {
             best_move,
@@ -1228,8 +1137,7 @@ fn extract_pv(tt: &Tt, root: &Chess, first: Move, root_hash: u64) -> Vec<Move> {
 
     let mut m = first;
     for _ in 0..24 {
-        let mut child = pos.clone();
-        child.play_unchecked(m);
+        let child = child_of(&pos, m);
         hash = hash_after(&pos, hash, m, &child);
         if seen.contains(&hash) {
             break;
@@ -1241,11 +1149,8 @@ fn extract_pv(tt: &Tt, root: &Chess, first: Move, root_hash: u64) -> Vec<Move> {
         if entry.mv == 0 {
             break;
         }
-        let Some(next) = pos
-            .legal_moves()
-            .iter()
-            .copied()
-            .find(|&cand| encode_move(cand) == entry.mv)
+        let Some(next) =
+            pos.legal_moves().iter().copied().find(|&cand| encode_move(cand) == entry.mv)
         else {
             break;
         };
@@ -1255,19 +1160,17 @@ fn extract_pv(tt: &Tt, root: &Chess, first: Move, root_hash: u64) -> Vec<Move> {
     pv
 }
 
+/// Parses a FEN into a position (shared by the tests of every module).
+#[cfg(test)]
+pub(crate) fn position(fen: &str) -> Chess {
+    use shakmaty::{CastlingMode, fen::Fen};
+    fen.parse::<Fen>().unwrap().into_position(CastlingMode::Standard).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shakmaty::fen::Fen;
     use shakmaty::uci::UciMove;
-    use shakmaty::CastlingMode;
-
-    fn position(fen: &str) -> Chess {
-        fen.parse::<Fen>()
-            .unwrap()
-            .into_position(CastlingMode::Standard)
-            .unwrap()
-    }
 
     impl ChessEngine {
         fn search_best_move(&mut self, pos: &Chess) -> Option<Move> {
@@ -1281,12 +1184,6 @@ mod tests {
 
     fn uci(m: Move) -> String {
         UciMove::from_standard(m).to_string()
-    }
-
-    #[test]
-    fn test_initial_board_kings() {
-        let chess = Chess::default();
-        assert!(validate_kings(chess.board()).is_ok());
     }
 
     #[test]
@@ -1348,9 +1245,7 @@ mod tests {
             if moves.is_empty() {
                 break;
             }
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             let m = moves[(seed >> 33) as usize % moves.len()];
             let mut child = pos.clone();
             child.play_unchecked(m);
@@ -1428,17 +1323,5 @@ mod tests {
         let result = engine.search(&pos, &stop);
         assert!(result.best_move.is_some());
         assert!(start.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn test_palette_limits() {
-        let board = Board::default();
-        let white_queen = Piece { color: Color::White, role: Role::Queen };
-        assert!(can_place_from_palette(&board, white_queen).is_err());
-        let mut empty = Board::empty();
-        assert!(can_place_from_palette(&empty, white_queen).is_ok());
-        empty.set_piece_at(Square::D1, white_queen);
-        let err = can_place_from_palette(&empty, white_queen).unwrap_err();
-        assert!(err.contains("queens") && err.contains("White"), "{err}");
     }
 }

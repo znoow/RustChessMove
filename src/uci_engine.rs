@@ -48,42 +48,38 @@ pub fn hash_for(think: Duration, threads: usize) -> usize {
     wanted.next_power_of_two().clamp(MIN_HASH_MB, MAX_HASH_MB)
 }
 
-/// CPU features needed by the `-avx2` builds of Reckless (x86-64-v3).
-fn cpu_has_avx2_build_support() -> bool {
+/// Build flavours of Reckless that this CPU can run, fastest first (`generic` always works).
+fn cpu_tiers() -> Vec<&'static str> {
+    let mut tiers = Vec::new();
     #[cfg(target_arch = "x86_64")]
     {
-        std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("bmi1")
-            && std::arch::is_x86_feature_detected!("bmi2")
-            && std::arch::is_x86_feature_detected!("fma")
-            && std::arch::is_x86_feature_detected!("lzcnt")
+        macro_rules! has {
+            ($($feature:tt),+) => { true $(&& std::arch::is_x86_feature_detected!($feature))+ };
+        }
+        // x86-64-v3 (`-avx2` builds), then Ice Lake / Zen 4 or newer (`-avx512` builds).
+        let avx2 = has!("avx2", "bmi1", "bmi2", "fma", "lzcnt");
+        if avx2
+            && has!(
+                "avx512f",
+                "avx512cd",
+                "avx512bw",
+                "avx512dq",
+                "avx512vl",
+                "avx512vnni",
+                "avx512vbmi",
+                "avx512vbmi2",
+                "avx512bitalg",
+                "gfni"
+            )
+        {
+            tiers.push("avx512");
+        }
+        if avx2 {
+            tiers.push("avx2");
+        }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
-
-/// CPU features needed by the `-avx512` builds of Reckless (Ice Lake / Zen 4 or newer).
-fn cpu_has_avx512_build_support() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        cpu_has_avx2_build_support()
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512cd")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512dq")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-            && std::arch::is_x86_feature_detected!("avx512vbmi")
-            && std::arch::is_x86_feature_detected!("avx512vbmi2")
-            && std::arch::is_x86_feature_detected!("avx512bitalg")
-            && std::arch::is_x86_feature_detected!("gfni")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    tiers.push("generic");
+    tiers
 }
 
 /// Folder of the program (`None` if unknown).
@@ -104,14 +100,8 @@ pub fn find_reckless_candidates() -> Vec<PathBuf> {
     }
 
     let (platform, ext) = if cfg!(windows) { ("windows", ".exe") } else { ("linux", "") };
-    let mut names = Vec::new();
-    if cpu_has_avx512_build_support() {
-        names.push(format!("reckless-{platform}-avx512{ext}"));
-    }
-    if cpu_has_avx2_build_support() {
-        names.push(format!("reckless-{platform}-avx2{ext}"));
-    }
-    names.push(format!("reckless-{platform}-generic{ext}"));
+    let mut names: Vec<String> =
+        cpu_tiers().iter().map(|tier| format!("reckless-{platform}-{tier}{ext}")).collect();
     names.push(format!("reckless{ext}"));
 
     if let Some(dir) = program_dir() {
@@ -149,10 +139,7 @@ impl UciEngine {
     /// A build that cannot run on this CPU fails here, so the caller can try the next one.
     pub fn start(path: &Path, threads: usize) -> Result<Self, String> {
         let mut command = Command::new(path);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             command.current_dir(dir);
         }
@@ -162,9 +149,8 @@ impl UciEngine {
             command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         }
 
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("cannot start {}: {e}", path.display()))?;
+        let mut child =
+            command.spawn().map_err(|e| format!("cannot start {}: {e}", path.display()))?;
         let stdin = child.stdin.take().ok_or("engine has no stdin")?;
         let stdout = child.stdout.take().ok_or("engine has no stdout")?;
 
@@ -362,14 +348,7 @@ impl UciEngine {
             pv.extend(best_move);
         }
 
-        Ok(SearchResult {
-            best_move,
-            score,
-            depth,
-            nodes,
-            elapsed: start.elapsed(),
-            pv,
-        })
+        Ok(SearchResult { best_move, score, depth, nodes, elapsed: start.elapsed(), pv })
     }
 }
 
@@ -412,10 +391,8 @@ fn parse_info(line: &str) -> Option<InfoLine> {
             "score" => match tokens.next() {
                 Some("cp") => info.score = tokens.next().and_then(|v| v.parse().ok()),
                 Some("mate") => {
-                    info.score = tokens
-                        .next()
-                        .and_then(|v| v.parse::<i32>().ok())
-                        .map(mate_to_score);
+                    info.score =
+                        tokens.next().and_then(|v| v.parse::<i32>().ok()).map(mate_to_score);
                 }
                 _ => {}
             },
@@ -441,22 +418,13 @@ fn mate_to_score(moves: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shakmaty::CastlingMode;
+    use crate::engine::position;
     use std::sync::Arc;
-
-    fn position(fen: &str) -> Chess {
-        fen.parse::<Fen>()
-            .unwrap()
-            .into_position(CastlingMode::Standard)
-            .unwrap()
-    }
 
     /// Path of a real UCI engine for the integration tests (`RUSTCHESSMOVE_RECKLESS`).
     /// The tests are skipped when it is not set.
     fn engine_path() -> Option<PathBuf> {
-        std::env::var_os(ENGINE_PATH_ENV)
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
+        std::env::var_os(ENGINE_PATH_ENV).map(PathBuf::from).filter(|p| p.is_file())
     }
 
     #[test]
@@ -528,9 +496,8 @@ mod tests {
 
         let stop = AtomicBool::new(false);
         let start = Chess::default();
-        let result = engine
-            .search(&start, Duration::from_millis(400), &stop)
-            .expect("search works");
+        let result =
+            engine.search(&start, Duration::from_millis(400), &stop).expect("search works");
         let m = result.best_move.expect("a move");
         assert!(start.legal_moves().contains(&m));
         assert!(result.depth >= 5, "depth {}", result.depth);
@@ -539,9 +506,8 @@ mod tests {
 
         // Same engine process, second position: mate in one.
         let mate = position("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1");
-        let result = engine
-            .search(&mate, Duration::from_millis(400), &stop)
-            .expect("second search works");
+        let result =
+            engine.search(&mate, Duration::from_millis(400), &stop).expect("second search works");
         assert_eq!(UciMove::from_standard(result.best_move.unwrap()).to_string(), "a1a8");
         assert_eq!(result.mate_in(), Some(1));
     }
@@ -556,9 +522,8 @@ mod tests {
             "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3",
         ] {
             let pos = position(fen);
-            let result = engine
-                .search(&pos, Duration::from_millis(300), &stop)
-                .expect("search works");
+            let result =
+                engine.search(&pos, Duration::from_millis(300), &stop).expect("search works");
             assert!(pos.legal_moves().contains(&result.best_move.unwrap()), "{fen}");
         }
     }
@@ -576,9 +541,8 @@ mod tests {
             })
         };
         let start = Instant::now();
-        let result = engine
-            .search(&Chess::default(), Duration::from_secs(30), &stop)
-            .expect("search works");
+        let result =
+            engine.search(&Chess::default(), Duration::from_secs(30), &stop).expect("search works");
         setter.join().unwrap();
         assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
         assert!(result.best_move.is_some());
@@ -596,17 +560,14 @@ mod tests {
         let mut engine = UciEngine::start(&path, 1).expect("engine starts");
         let stop = AtomicBool::new(false);
         let mated = position("R5k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1");
-        let result = engine
-            .search(&mated, Duration::from_millis(200), &stop)
-            .expect("search works");
+        let result =
+            engine.search(&mated, Duration::from_millis(200), &stop).expect("search works");
         assert!(result.best_move.is_none());
 
         // A forced move is returned at once, and the engine keeps working afterwards.
         let forced = position("8/4k3/8/8/8/3q4/K7/2r5 w - - 0 1");
         let started = Instant::now();
-        let result = engine
-            .search(&forced, Duration::from_secs(10), &stop)
-            .expect("forced move");
+        let result = engine.search(&forced, Duration::from_secs(10), &stop).expect("forced move");
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(result.best_move.is_some());
         let normal = engine

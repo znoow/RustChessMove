@@ -16,12 +16,7 @@ fn report_error(message: &str) {
 
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn MessageBoxW(
-            hwnd: *mut c_void,
-            text: *const u16,
-            caption: *const u16,
-            kind: u32,
-        ) -> i32;
+        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -34,12 +29,7 @@ fn report_error(message: &str) {
     // SAFETY: both pointers refer to valid NUL-terminated UTF-16 strings that
     // stay alive for the whole duration of the call; a null owner window is allowed.
     unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            caption.as_ptr(),
-            MB_ICONERROR,
-        );
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_ICONERROR);
     }
 }
 
