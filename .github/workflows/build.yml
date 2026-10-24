@@ -63,12 +63,14 @@ jobs:
             }
           }
 
-      # Run tests with the release profile so the engine tests run at full speed.
+      # Tests use the dedicated `ci` profile (optimised, but no fat LTO / 1 codegen unit),
+      # so the engine tests still run fast and compilation is much quicker. The shipped
+      # binary below is built with `[profile.release]`.
       - name: Run Tests
         shell: pwsh
         env:
           RUSTCHESSMOVE_RECKLESS: ${{ github.workspace }}\dist\reckless-windows-generic.exe
-        run: cargo test --release --locked --verbose
+        run: cargo test --profile ci --locked --verbose
 
       - name: Build Release Binary
         run: cargo build --release --locked --verbose

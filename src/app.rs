@@ -1,4 +1,4 @@
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Vec2};
+use egui::{Align2, Color32, FontId, Galley, Pos2, Rect, Sense, Vec2};
 use shakmaty::san::SanPlus;
 use shakmaty::{
     Bitboard, Board, CastlingMode, Chess, Color, File, Move, MoveList, Piece, Position, Rank, Role,
@@ -177,6 +177,7 @@ const ENGINE_IDLE_RELEASE: Duration = Duration::from_secs(60);
 const PALETTE_ROLES: [Role; 5] = [Role::Queen, Role::Rook, Role::Bishop, Role::Knight, Role::Pawn];
 
 /// Square shown at visual position (`row`, `col`), counted from the top left of the board.
+#[inline]
 fn square_at(row: usize, col: usize, flipped: bool) -> Square {
     let (rank, file) = if flipped { (row, 7 - col) } else { (7 - row, col) };
     Square::new((rank * 8 + file) as u32)
@@ -201,9 +202,14 @@ pub struct RustChessMoveApp {
     /// Black's point of view). It is detected automatically from the piece placement
     /// and can be toggled by hand. Flipping the board on screen never changes it.
     mirrored: bool,
+    /// True when the board has changed and `refresh_orientation` needs to run before rendering.
+    orientation_dirty: bool,
 
     // UI & Interaction state
     selected_square: Option<Square>,
+    /// Cached `(selected_square, legal_moves, legal_destinations_for_selected)` so we do not
+    /// re-validate the position and regenerate legal moves on every rendered frame.
+    selection_cache: Option<(Square, MoveList, Bitboard)>,
     dragged_piece: Option<(Piece, Option<Square>)>, // (piece, source_square: None if from palette)
     dragged_pos: Option<Pos2>,
     /// Castling rights as they were when the current drag from the board started.
@@ -242,7 +248,6 @@ impl RustChessMoveApp {
         let (tx, rx) = channel();
         let engine_kind =
             if engines.candidates.is_empty() { EngineKind::Builtin } else { EngineKind::Reckless };
-
         Self {
             board: Board::default(),
             turn: Color::White,
@@ -250,7 +255,9 @@ impl RustChessMoveApp {
             castling: Bitboard::CORNERS,
             ep_square: None,
             mirrored: false,
+            orientation_dirty: false,
             selected_square: None,
+            selection_cache: None,
             dragged_piece: None,
             dragged_pos: None,
             drag_castling: Bitboard::EMPTY,
@@ -280,6 +287,8 @@ impl RustChessMoveApp {
     fn board_changed(&mut self) {
         self.ep_square = None;
         self.last_move = None; // an engine highlight no longer matches the position
+        self.selection_cache = None;
+        self.orientation_dirty = true;
         if self.is_calculating() {
             self.cancel_search();
             self.status_message = "Position changed: calculation cancelled.".to_string();
@@ -359,14 +368,21 @@ impl RustChessMoveApp {
     fn refresh_orientation(&mut self) {
         let mean = |color: Color| {
             let bb = self.board.by_color(color);
-            let sum: f32 = bb.into_iter().map(|sq| (sq as usize / 8) as f32).sum();
-            (bb.count(), sum / bb.count().max(1) as f32)
+            let count = bb.count();
+            let sum: u32 = bb.into_iter().map(|sq| sq as u32 / 8).sum();
+            (count, sum as f32 / count.max(1) as f32)
         };
         let (white_count, white_mean) = mean(Color::White);
         let (black_count, black_mean) = mean(Color::Black);
         if white_count >= 5 && black_count >= 5 && (white_mean - black_mean).abs() >= 1.5 {
-            self.mirrored = white_mean > black_mean;
+            let mirrored = white_mean > black_mean;
+            if mirrored != self.mirrored {
+                // The cached legal moves were generated for the other orientation.
+                self.mirrored = mirrored;
+                self.selection_cache = None;
+            }
         }
+        self.orientation_dirty = false;
     }
 
     /// The rank on which a pawn of `color` has reached its last rank and has to be
@@ -406,8 +422,14 @@ impl RustChessMoveApp {
 
     /// Convert board into current shakmaty Chess position if valid
     fn current_chess_position(&self) -> Result<Chess, String> {
-        validate_kings(&self.board)?;
+        self.position_for(self.turn)
+    }
 
+    /// Like `current_chess_position`, but with `turn` to move. This lets the legal moves of
+    /// the side that is not on turn be shown and played (the turn then passes to the other
+    /// side). Fails, as any setup does, when the side that would not be on turn is in check.
+    fn position_for(&self, turn: Color) -> Result<Chess, String> {
+        validate_kings(&self.board)?;
         if (self.board.pawns() & Bitboard::BACKRANKS).any() {
             return Err(
                 "A pawn is on its last rank. Drag a piece from the Palette onto it to replace it."
@@ -415,17 +437,20 @@ impl RustChessMoveApp {
             );
         }
 
-        let (board, turn) = self.swap_if_mirrored(self.board.clone(), self.turn);
+        // An en passant capture is only possible for the side that is really on turn.
+        let ep_square = if turn == self.turn { self.ep_square } else { None };
+        let (board, turn) = self.swap_if_mirrored(self.board.clone(), turn);
+        let castling_rights = self.effective_castling_rights();
         let build = |ep_square| {
             let mut setup = Setup::empty();
             setup.board = board.clone();
             setup.turn = turn;
-            setup.castling_rights = self.effective_castling_rights();
+            setup.castling_rights = castling_rights;
             setup.ep_square = ep_square;
             setup.position::<Chess>(CastlingMode::Standard)
         };
         // A stale en passant square must never make the position unusable.
-        build(self.ep_square).or_else(|_| build(None)).map_err(|_| {
+        build(ep_square).or_else(|_| build(None)).map_err(|_| {
             "Illegal position on chess board! Check piece placements or invalid checks.".to_string()
         })
     }
@@ -438,6 +463,7 @@ impl RustChessMoveApp {
 
         // Set turn strictly to engine_color for calculation
         self.turn = self.engine_color;
+        self.selection_cache = None;
 
         let chess_pos = match self.current_chess_position() {
             Ok(pos) => pos,
@@ -480,7 +506,13 @@ impl RustChessMoveApp {
 
     /// Make a move on board
     fn apply_move(&mut self, m: Move) {
-        if let Ok(pos) = self.current_chess_position()
+        self.apply_move_for(m, self.turn);
+    }
+
+    /// Makes a move of the side `mover`, even if it is not its turn; the turn then passes
+    /// to the other side.
+    fn apply_move_for(&mut self, m: Move, mover: Color) {
+        if let Ok(pos) = self.position_for(mover)
             && let Ok(next_pos) = pos.play(m)
         {
             let squares = match m {
@@ -575,7 +607,7 @@ impl RustChessMoveApp {
     }
 
     /// Returns solid piece symbol for role
-    fn role_symbol(role: Role) -> &'static str {
+    const fn role_symbol(role: Role) -> &'static str {
         match role {
             Role::King => "♚",
             Role::Queen => "♛",
@@ -586,21 +618,28 @@ impl RustChessMoveApp {
         }
     }
 
-    /// Draw piece with crisp filled graphics and solid White interior.
-    /// The glyph is laid out once and re-used for the outline and the fill.
-    fn draw_piece(painter: &egui::Painter, center: Pos2, piece: Piece, square_size: f32) {
-        // Whole pixel sizes keep the number of different glyph sizes (and so the memory
-        // of the font cache) small while the board is zoomed or resized.
-        let galley = painter.layout_no_wrap(
-            Self::role_symbol(piece.role).to_owned(),
-            FontId::proportional((square_size * 0.72).round()),
-            Color32::WHITE,
-        );
+    /// Builds a pre-laid-out `Galley` for each of the 6 chess roles at `square_size`
+    /// so we only lay out 6 glyphs per frame instead of up to 32.
+    fn layout_role_galleys(painter: &egui::Painter, square_size: f32) -> [Arc<Galley>; 6] {
+        let font = FontId::proportional((square_size * 0.72).round());
+        Role::ALL.map(|role| {
+            painter.layout_no_wrap(Self::role_symbol(role).to_owned(), font.clone(), Color32::WHITE)
+        })
+    }
+
+    /// Draws a piece using a pre-laid-out `Galley`.
+    fn draw_piece_galley(
+        painter: &egui::Painter,
+        center: Pos2,
+        color: Color,
+        galley: &Arc<Galley>,
+    ) {
         let top_left = center - galley.size() / 2.0;
 
         const AXES: [(f32, f32); 4] = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)];
         const DIAGONALS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0)];
-        let white = piece.color == Color::White;
+
+        let white = color == Color::White;
         // White piece: thick black silhouette first, then the white fill on top.
         // Black piece: dark body with a subtle thin light outline.
         let (outline_color, fill_color, reach) = if white {
@@ -608,19 +647,36 @@ impl RustChessMoveApp {
         } else {
             (Color32::from_rgb(220, 220, 220), Color32::from_rgb(15, 15, 15), 1.0)
         };
-        let shifts = AXES
-            .iter()
-            .map(|&(dx, dy)| (dx * reach, dy * reach))
-            .chain(DIAGONALS.iter().copied().filter(|_| white));
 
-        for (dx, dy) in shifts {
+        for &(dx, dy) in &AXES {
             painter.galley_with_override_text_color(
-                top_left + Vec2::new(dx, dy),
-                galley.clone(),
+                top_left + Vec2::new(dx * reach, dy * reach),
+                Arc::clone(galley),
                 outline_color,
             );
         }
-        painter.galley_with_override_text_color(top_left, galley, fill_color);
+        if white {
+            // Diagonals stay at a fixed 1 px offset (NOT multiplied by `reach`): at 1.5 px
+            // they land ~2.1 px away and leave a ragged, shadow-like fringe around the glyph.
+            for &(dx, dy) in &DIAGONALS {
+                painter.galley_with_override_text_color(
+                    top_left + Vec2::new(dx, dy),
+                    Arc::clone(galley),
+                    outline_color,
+                );
+            }
+        }
+        painter.galley_with_override_text_color(top_left, Arc::clone(galley), fill_color);
+    }
+
+    /// Draw piece with crisp filled graphics and solid White interior.
+    fn draw_piece(painter: &egui::Painter, center: Pos2, piece: Piece, square_size: f32) {
+        let galley = painter.layout_no_wrap(
+            Self::role_symbol(piece.role).to_owned(),
+            FontId::proportional((square_size * 0.72).round()),
+            Color32::WHITE,
+        );
+        Self::draw_piece_galley(painter, center, piece.color, &galley);
     }
 
     /// Renders piece palette with direct drag & drop support
@@ -631,15 +687,15 @@ impl RustChessMoveApp {
             // palettes starts at exactly the same horizontal position.
             let font = FontId::proportional(14.0);
             let text_color = ui.visuals().text_color();
-            let caption = |color: Color| {
-                ui.painter().layout_no_wrap(
-                    format!("{color:?} Palette: "),
-                    font.clone(),
-                    text_color,
-                )
+            let white_galley =
+                ui.painter().layout_no_wrap("White Palette: ".to_owned(), font.clone(), text_color);
+            let black_galley =
+                ui.painter().layout_no_wrap("Black Palette: ".to_owned(), font, text_color);
+            let width = white_galley.size().x.max(black_galley.size().x);
+            let galley = match color {
+                Color::White => white_galley,
+                Color::Black => black_galley,
             };
-            let width = caption(Color::White).size().x.max(caption(Color::Black).size().x);
-            let galley = caption(color);
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(width, galley.size().y), Sense::hover());
             ui.painter().galley(rect.min, galley, text_color);
@@ -652,28 +708,34 @@ impl RustChessMoveApp {
             } else {
                 (Color32::BLACK, Color32::from_gray(200))
             };
+            let btn_font = FontId::proportional((28.0 * scale).round());
+            let btn_size = Vec2::splat(44.0 * scale);
+            let stroke = egui::Stroke::new(1.0, Color32::from_gray(110));
 
             for role in PALETTE_ROLES {
                 let piece = role.of(color);
                 let piece_text = egui::RichText::new(Self::role_symbol(role))
-                    .font(FontId::proportional((28.0 * scale).round()))
+                    .font(btn_font.clone())
                     .color(glyph_color);
 
                 let piece_btn = ui.add(
                     egui::Button::new(piece_text)
                         .fill(tile_color)
-                        .stroke(egui::Stroke::new(1.0, Color32::from_gray(110)))
-                        .min_size(Vec2::splat(44.0 * scale))
+                        .stroke(stroke)
+                        .min_size(btn_size)
                         .sense(Sense::click_and_drag()),
                 );
 
-                // Direct Drag & Drop or Click from palette
-                if (piece_btn.drag_started()
+                // Direct Drag & Drop or Click from palette (left mouse button only)
+                let primary_down = ui.input(|i| i.pointer.primary_down());
+                if (piece_btn.drag_started_by(egui::PointerButton::Primary)
                     || piece_btn.clicked()
-                    || piece_btn.is_pointer_button_down_on())
+                    || (piece_btn.is_pointer_button_down_on() && primary_down))
                     && self.dragged_piece.is_none()
                 {
                     self.dragged_piece = Some((piece, None));
+                    self.selected_square = None;
+                    self.selection_cache = None;
                     if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                         self.dragged_pos = Some(pos);
                     }
@@ -696,16 +758,38 @@ impl RustChessMoveApp {
         self.board_scale_pct.clamp(MIN_BOARD_SCALE_PCT, MAX_BOARD_SCALE_PCT) as f32 / 100.0
     }
 
+    /// Updates and returns the cached `(legal_moves, legal_dests_for_selected)` for the
+    /// currently selected square, avoiding position reconstruction on every frame.
+    fn ensure_selection_cache(&mut self) {
+        let Some(sel_sq) = self.selected_square else {
+            self.selection_cache = None;
+            return;
+        };
+        if self.selection_cache.as_ref().is_some_and(|(cached_sq, _, _)| *cached_sq == sel_sq) {
+            return;
+        }
+        let Some(piece) = self.board.piece_at(sel_sq) else {
+            self.selection_cache = None;
+            return;
+        };
+        // Moves are generated for the color of the selected piece, whoever is on turn.
+        let legal_moves =
+            self.position_for(piece.color).map(|pos| pos.legal_moves()).unwrap_or_default();
+        let dests: Bitboard =
+            legal_moves.iter().filter(|m| m.from() == Some(sel_sq)).map(|m| m.to()).collect();
+        self.selection_cache = Some((sel_sq, legal_moves, dests));
+    }
+
     /// Mouse input on the board: picking up, dropping, clicking and clearing pieces.
     fn handle_board_input(
         &mut self,
         ui: &egui::Ui,
         response: &egui::Response,
         hovered_square: Option<Square>,
-        legal_moves: &MoveList,
     ) {
         // Drag start on board square
-        if response.drag_started()
+        // Only the left button drags pieces; the right button is for removing them.
+        if response.drag_started_by(egui::PointerButton::Primary)
             && let Some(clicked_sq) = hovered_square
             && let Some(piece) = self.board.piece_at(clicked_sq)
         {
@@ -713,6 +797,7 @@ impl RustChessMoveApp {
             self.take_piece(clicked_sq);
             self.dragged_piece = Some((piece, Some(clicked_sq)));
             self.selected_square = None;
+            self.selection_cache = None;
         }
 
         // Drag release
@@ -726,21 +811,7 @@ impl RustChessMoveApp {
         if response.clicked()
             && let Some(clicked_sq) = hovered_square
         {
-            if let Some(sel_sq) = self.selected_square {
-                if sel_sq == clicked_sq {
-                    self.selected_square = None;
-                } else if let Some(found_move) =
-                    Self::find_legal_move(legal_moves, sel_sq, clicked_sq)
-                {
-                    // Legal move
-                    self.apply_move(found_move);
-                } else {
-                    self.free_move(sel_sq, clicked_sq);
-                    self.selected_square = None;
-                }
-            } else if self.board.piece_at(clicked_sq).is_some() {
-                self.selected_square = Some(clicked_sq);
-            }
+            self.click_square(clicked_sq);
         }
 
         // Secondary click / Right click to clear square
@@ -760,6 +831,8 @@ impl RustChessMoveApp {
     fn put_back(&mut self, piece: Piece, from: Square) {
         self.board.set_piece_at(from, piece);
         self.castling = self.drag_castling;
+        self.selection_cache = None;
+        self.orientation_dirty = true;
     }
 
     /// Handles a piece released after a drag. `src` is the square it was lifted from, or
@@ -775,6 +848,7 @@ impl RustChessMoveApp {
             self.status_message = "Kings can not be removed or replaced.".to_string();
             return;
         }
+
         match (target, src) {
             // Palette piece dropped on the board: check palette limits
             (Some(target_sq), None) => {
@@ -798,17 +872,49 @@ impl RustChessMoveApp {
         }
     }
 
-    /// Moves a piece to any square, whether the move is legal or not (a king can not be
-    /// replaced by it).
-    fn free_move(&mut self, from: Square, to: Square) {
-        let Some(piece) = self.board.piece_at(from) else { return };
-        if self.is_king_at(to) {
-            self.status_message = "Kings can not be removed or replaced.".to_string();
+    /// Simple left click on a square. With a piece selected, only a square marked with a
+    /// green dot is accepted; a click on another piece selects that piece instead, and any
+    /// other square is refused. Moving a piece anywhere needs a press and drag.
+    fn click_square(&mut self, clicked_sq: Square) {
+        let Some(sel_sq) = self.selected_square else {
+            if self.board.piece_at(clicked_sq).is_some() {
+                self.selected_square = Some(clicked_sq);
+                self.ensure_selection_cache();
+            }
+            return;
+        };
+        if sel_sq == clicked_sq {
+            self.selected_square = None;
+            self.selection_cache = None;
             return;
         }
-        self.take_piece(from);
-        self.place_piece(to, piece);
-        self.status_message = format!("Free move from {from:?} to {to:?}");
+        let Some(selected) = self.board.piece_at(sel_sq) else {
+            self.selected_square = None;
+            self.selection_cache = None;
+            return;
+        };
+        self.ensure_selection_cache();
+        let found_move = self
+            .selection_cache
+            .as_ref()
+            .and_then(|(_, moves, _)| Self::find_legal_move(moves, sel_sq, clicked_sq));
+        if let Some(m) = found_move {
+            self.apply_move_for(m, selected.color);
+        } else if self.board.piece_at(clicked_sq).is_some() {
+            // Another piece: show its moves; nothing is moved or removed.
+            self.selected_square = Some(clicked_sq);
+            self.selection_cache = None;
+            self.ensure_selection_cache();
+        } else {
+            self.status_message = match self.position_for(selected.color) {
+                Err(err) => format!("Illegal move: {err}"),
+                Ok(_) => format!(
+                    "Illegal move: {:?} {:?} can not go from {sel_sq:?} to {clicked_sq:?}. \
+                     Click a square with a green dot, or press and drag the piece to move it freely.",
+                    selected.color, selected.role
+                ),
+            };
+        }
     }
 
     /// Right click: clears a square, except the squares of the kings.
@@ -830,17 +936,6 @@ impl RustChessMoveApp {
         let square_size = board_size / 8.0;
         let flipped = self.flipped;
 
-        // Legal moves are only needed while a piece is selected (hints and the second click).
-        let legal_moves = match self.selected_square {
-            Some(_) => {
-                self.current_chess_position().map(|pos| pos.legal_moves()).unwrap_or_default()
-            }
-            None => MoveList::new(),
-        };
-        let legal_dests_for_selected = self.selected_square.map_or(Bitboard::EMPTY, |sel_sq| {
-            legal_moves.iter().filter(|m| m.from() == Some(sel_sq)).map(|m| m.to()).collect()
-        });
-
         // Pointer position; fall back to the last known one when it left the window.
         let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
         if let Some(pos) = pointer_pos {
@@ -856,14 +951,30 @@ impl RustChessMoveApp {
             (col < 8 && row < 8).then(|| square_at(row, col, flipped))
         });
 
-        self.handle_board_input(ui, &response, hovered_square, &legal_moves);
+        self.handle_board_input(ui, &response, hovered_square);
+        self.ensure_selection_cache();
+
+        let legal_dests_for_selected =
+            self.selection_cache.as_ref().map_or(Bitboard::EMPTY, |(_, _, dests)| *dests);
 
         // Colors
         let light_square_color = Color32::from_rgb(240, 217, 181);
         let dark_square_color = Color32::from_rgb(181, 136, 99);
         let highlight_move_color = Color32::from_rgba_unmultiplied(205, 210, 106, 180);
         let selected_square_color = Color32::from_rgba_unmultiplied(100, 110, 255, 180);
-        let legal_hint_color = Color32::from_rgba_unmultiplied(40, 180, 40, 180);
+        // The green dots pulse smoothly between 100% and 50% intensity (1 s down, 1 s up),
+        // so a piece under a dot becomes clearly visible while the dot is faint.
+        let pulse = 0.75 + 0.25 * (std::f64::consts::PI * ui.input(|i| i.time)).cos() as f32;
+        let legal_hint_color =
+            Color32::from_rgba_unmultiplied(40, 180, 40, (180.0 * pulse).round() as u8);
+        if legal_dests_for_selected.any() {
+            // Keep animating, but only while there are dots to animate.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        }
+
+        // Pre-layout the 6 role glyphs once for the entire 64-square grid
+        let role_galleys = Self::layout_role_galleys(&painter, square_size);
+        let coord_font = FontId::proportional(12.0);
 
         // Render board grid
         for row in 0..8 {
@@ -871,42 +982,48 @@ impl RustChessMoveApp {
                 let sq = square_at(row, col, flipped);
                 let sq_color =
                     if (row + col) % 2 == 0 { light_square_color } else { dark_square_color };
+
                 let sq_min = board_rect.min + Vec2::new(col as f32, row as f32) * square_size;
                 let sq_rect = Rect::from_min_size(sq_min, Vec2::splat(square_size));
 
                 painter.rect_filled(sq_rect, 0.0, sq_color);
 
                 // Highlights: last engine move (source & destination) and selection
-                for (active, color) in [
-                    (
-                        self.last_move.is_some_and(|(from, to)| sq == from || sq == to),
-                        highlight_move_color,
-                    ),
-                    (self.selected_square == Some(sq), selected_square_color),
-                ] {
-                    if active {
-                        painter.rect_filled(sq_rect, 0.0, color);
-                    }
+                if self.last_move.is_some_and(|(from, to)| sq == from || sq == to) {
+                    painter.rect_filled(sq_rect, 0.0, highlight_move_color);
+                }
+                if self.selected_square == Some(sq) {
+                    painter.rect_filled(sq_rect, 0.0, selected_square_color);
                 }
 
-                // Legal destination hint
+                if let Some(piece) = self.board.piece_at(sq) {
+                    let galley = &role_galleys[piece.role as usize - 1];
+                    Self::draw_piece_galley(&painter, sq_rect.center(), piece.color, galley);
+                }
+
+                // Legal destination hint, drawn on top of the piece it may capture
                 if legal_dests_for_selected.contains(sq) {
                     painter.circle_filled(sq_rect.center(), square_size * 0.18, legal_hint_color);
                 }
 
-                if let Some(piece) = self.board.piece_at(sq) {
-                    Self::draw_piece(&painter, sq_rect.center(), piece, square_size);
-                }
-
                 // Coordinate annotations on board edges
-                let label = |pos: Pos2, align: Align2, text: char| {
-                    painter.text(pos, align, text, FontId::proportional(12.0), Color32::GRAY);
-                };
                 if col == 0 {
-                    label(sq_rect.min + Vec2::splat(4.0), Align2::LEFT_TOP, sq.rank().char());
+                    painter.text(
+                        sq_rect.min + Vec2::splat(4.0),
+                        Align2::LEFT_TOP,
+                        sq.rank().char(),
+                        coord_font.clone(),
+                        Color32::GRAY,
+                    );
                 }
                 if row == 7 {
-                    label(sq_rect.max - Vec2::new(10.0, 14.0), Align2::LEFT_TOP, sq.file().char());
+                    painter.text(
+                        sq_rect.max - Vec2::new(10.0, 14.0),
+                        Align2::LEFT_TOP,
+                        sq.file().char(),
+                        coord_font.clone(),
+                        Color32::GRAY,
+                    );
                 }
             }
         }
@@ -927,9 +1044,11 @@ impl RustChessMoveApp {
         self.turn = Color::White;
         self.last_move = None;
         self.selected_square = None;
+        self.selection_cache = None;
         self.castling = Bitboard::CORNERS;
         self.ep_square = None;
         self.mirrored = false;
+        self.orientation_dirty = false;
         self.status_message = "Board reset to initial position.".to_string();
     }
 
@@ -948,6 +1067,7 @@ impl RustChessMoveApp {
 
                 ui.add_space(5.0);
                 ui.checkbox(&mut self.auto_move, "Move automatically");
+
                 ui.add_space(10.0);
 
                 // Engine side selector (Black or White)
@@ -1060,7 +1180,9 @@ impl eframe::App for RustChessMoveApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.refresh_orientation();
+        if self.orientation_dirty {
+            self.refresh_orientation();
+        }
 
         // The controls live in a panel of fixed width, so they never move while the board
         // is being zoomed (a slider that moves under the mouse feeds back into itself).
@@ -1107,6 +1229,7 @@ mod tests {
     fn test_palette_limits() {
         let white_queen = Role::Queen.of(Color::White);
         assert!(can_place_from_palette(&Board::default(), white_queen).is_err());
+
         let mut empty = Board::empty();
         assert!(can_place_from_palette(&empty, white_queen).is_ok());
         empty.set_piece_at(Square::D1, white_queen);
@@ -1139,15 +1262,13 @@ mod tests {
         // A palette piece or a piece lifted from the board can not replace a king.
         app.drop_piece(Role::Queen.of(Color::White), None, Some(Square::E8));
         assert_eq!(app.board.piece_at(Square::E8), Some(black_king));
+
         app.drag_castling = app.castling;
         let rook = app.take_piece(Square::H1).unwrap();
         app.drop_piece(rook, Some(Square::H1), Some(Square::E8));
         assert_eq!(app.board.piece_at(Square::H1), Some(rook));
         assert_eq!(app.board.piece_at(Square::E8), Some(black_king));
         assert_eq!(app.castling, Bitboard::CORNERS);
-        app.free_move(Square::A1, Square::E1);
-        assert_eq!(app.board.piece_at(Square::A1), Some(Role::Rook.of(Color::White)));
-        assert_eq!(app.board.piece_at(Square::E1), Some(white_king));
 
         // A king can still be moved to an empty square.
         app.drag_castling = app.castling;
@@ -1155,6 +1276,38 @@ mod tests {
         app.drop_piece(king, Some(Square::E1), Some(Square::E4));
         assert_eq!(app.board.piece_at(Square::E4), Some(white_king));
         assert_eq!(app.board.piece_at(Square::E1), None);
+    }
+
+    #[test]
+    fn test_black_piece_shows_and_plays_legal_moves_on_whites_turn() {
+        let mut app = test_app();
+        assert_eq!(app.turn, Color::White);
+        app.click_square(Square::E7);
+        let dests = app.selection_cache.as_ref().map(|(_, _, d)| *d).unwrap();
+        assert!(dests.contains(Square::E6) && dests.contains(Square::E5));
+        assert_eq!(dests.count(), 2);
+        app.click_square(Square::E5);
+        assert_eq!(app.board.piece_at(Square::E5), Some(Role::Pawn.of(Color::Black)));
+        assert_eq!(app.turn, Color::White);
+    }
+
+    #[test]
+    fn test_click_off_green_dots_is_refused_and_keeps_selection() {
+        let mut app = test_app();
+        app.click_square(Square::E2);
+        app.click_square(Square::E5); // empty square without a dot
+        assert!(app.status_message.starts_with("Illegal move"), "{}", app.status_message);
+        assert_eq!(app.selected_square, Some(Square::E2));
+        assert_eq!(app.board.piece_at(Square::E2), Some(Role::Pawn.of(Color::White)));
+        // a click on a piece that is not a legal target only selects that piece
+        app.click_square(Square::D7);
+        assert_eq!(app.selected_square, Some(Square::D7));
+        assert_eq!(app.board.piece_at(Square::E2), Some(Role::Pawn.of(Color::White)));
+        assert_eq!(app.board.piece_at(Square::D7), Some(Role::Pawn.of(Color::Black)));
+        // clicking another piece of the same color switches the selection
+        app.click_square(Square::B1);
+        assert_eq!(app.selected_square, Some(Square::B1));
+        assert!(app.selection_cache.as_ref().unwrap().2.contains(Square::C3));
     }
 
     #[test]
@@ -1212,12 +1365,9 @@ mod tests {
     #[test]
     fn test_apply_move_does_not_highlight() {
         let mut app = test_app();
-
         let chess = app.current_chess_position().unwrap();
         let m = chess.legal_moves()[0];
-
         app.apply_move(m);
-
         assert_eq!(app.last_move, None);
         assert_eq!(app.turn, Color::Black);
     }
@@ -1225,7 +1375,6 @@ mod tests {
     #[test]
     fn test_free_piece_repositioning_and_removal() {
         let mut app = test_app();
-
         // Initially White Pawn on A2 (Square::A2)
         assert!(app.board.piece_at(Square::A2).is_some());
 
@@ -1272,6 +1421,7 @@ mod tests {
         app.board.set_piece_at(Square::H1, Role::King.of(Color::Black));
         app.board.set_piece_at(Square::A7, Role::Pawn.of(Color::White));
         app.castling = Bitboard::EMPTY;
+
         let pos = app.current_chess_position().unwrap();
         let legal = pos.legal_moves();
         let m = RustChessMoveApp::find_legal_move(&legal, Square::A7, Square::A8).unwrap();
@@ -1345,6 +1495,7 @@ mod tests {
         app.board.set_piece_at(Square::D1, Role::Queen.of(Color::White));
         let queen = Role::Queen.of(Color::White);
         assert!(can_place_from_palette(&app.board, queen).is_err());
+
         app.board.set_piece_at(Square::A8, Role::Pawn.of(Color::White));
         assert!(app.try_promote_from_palette(Square::A8, queen), "extra queen via promotion");
 
@@ -1390,6 +1541,32 @@ mod tests {
     }
 
     #[test]
+    fn test_selection_cache_follows_board_edits_and_orientation() {
+        let dests = |app: &RustChessMoveApp| app.selection_cache.as_ref().map(|(_, _, d)| *d);
+        let mut app = test_app();
+        app.selected_square = Some(Square::E2);
+        app.ensure_selection_cache();
+        assert_eq!(dests(&app), Some(Bitboard::from(Square::E3) | Bitboard::from(Square::E4)));
+
+        // Editing the board drops the cache; the next call sees the blocked pawn.
+        let pawn = app.take_piece(Square::D2).unwrap();
+        app.place_piece(Square::E3, pawn);
+        assert!(app.selection_cache.is_none());
+        app.ensure_selection_cache();
+        assert_eq!(dests(&app), Some(Bitboard::EMPTY));
+
+        // A change of the detected orientation also invalidates the legal moves.
+        let mut app = test_app();
+        app.selected_square = Some(Square::E2);
+        app.ensure_selection_cache();
+        assert!(app.selection_cache.is_some());
+        app.board.flip_vertical();
+        app.refresh_orientation();
+        assert!(app.mirrored);
+        assert!(app.selection_cache.is_none());
+    }
+
+    #[test]
     fn test_sparse_positions_keep_the_orientation() {
         let mut app = bare_kings();
         app.mirrored = true;
@@ -1407,6 +1584,7 @@ mod tests {
         app.turn = Color::Black;
         let legal = app.current_chess_position().unwrap().legal_moves();
         assert!(RustChessMoveApp::find_legal_move(&legal, Square::E2, Square::E4).is_some());
+
         app.turn = Color::White;
         let legal = app.current_chess_position().unwrap().legal_moves();
         assert!(RustChessMoveApp::find_legal_move(&legal, Square::E7, Square::E5).is_some());
@@ -1436,6 +1614,7 @@ mod tests {
         // ... and the usual last ranks are NOT last ranks for the opposite colors
         app.board.set_piece_at(Square::F8, Role::Pawn.of(Color::White));
         app.board.set_piece_at(Square::G1, Role::Pawn.of(Color::Black));
+
         for flipped in [false, true] {
             app.flipped = flipped;
             assert!(app.is_pawn_on_last_rank(Square::C8));
@@ -1443,6 +1622,7 @@ mod tests {
             assert!(!app.is_pawn_on_last_rank(Square::F8));
             assert!(!app.is_pawn_on_last_rank(Square::G1));
         }
+
         let black_queen = Role::Queen.of(Color::Black);
         assert!(app.try_promote_from_palette(Square::C8, black_queen));
         let white_pawn = Role::Pawn.of(Color::White);
@@ -1458,6 +1638,7 @@ mod tests {
         }
         let legal = app.current_chess_position().unwrap().legal_moves();
         assert!(legal.iter().any(|m| m.is_castle()), "Black castles on rank 1 when mirrored");
+
         // lifting the black king from E1 ends the black rights, not the white ones
         app.note_square_vacated(Square::E1);
         assert!(!app.castling.contains(Square::A1) && !app.castling.contains(Square::H1));
@@ -1541,6 +1722,7 @@ mod tests {
         let mut app = test_app();
         app.calculating_since = Some(Instant::now());
         app.search_id = 5;
+
         let chess = Chess::default();
         let m = chess.legal_moves()[0];
         let result = SearchResult {
@@ -1581,6 +1763,7 @@ mod tests {
         app.engine_color = Color::White;
         app.calculate_next_move(&ctx);
         assert!(app.is_calculating());
+
         let res = app.rx.recv_timeout(Duration::from_secs(10)).expect("engine result");
         app.handle_engine_result(res);
         assert!(!app.is_calculating());

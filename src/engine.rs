@@ -15,9 +15,10 @@
 //!   insufficient material
 
 use shakmaty::zobrist::{Zobrist64, ZobristValue};
-use shakmaty::{Board, Chess, Color, EnPassantMode, Move, Position, Role, Square};
-use std::sync::Arc;
+use shakmaty::{Board, Chess, Color, EnPassantMode, Move, Position, Role};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -38,7 +39,7 @@ const EP_MODE: EnPassantMode = EnPassantMode::Legal;
 // ---------------------------------------------------------------------------
 
 /// Piece-Square Tables written from White's point of view with rank 8 in the
-/// first row (the way chess diagrams are drawn). See `pst_index`.
+/// first row (the way chess diagrams are drawn).
 #[rustfmt::skip]
 const PAWN_PST: [i32; 64] = [
      0,  0,  0,  0,  0,  0,  0,  0,
@@ -131,6 +132,48 @@ const PST: [&[i32; 64]; 6] =
 /// Material values in centipawns (middlegame / endgame).
 const MG_VALUE: [i32; 6] = [100, 320, 330, 500, 900, 0];
 const EG_VALUE: [i32; 6] = [115, 310, 325, 520, 940, 0];
+
+/// Combined material + piece-square tables (`[color_idx][role_idx][square]`),
+/// precomputed at compile time to eliminate per-square branches and index flipping.
+const MG_PIECE_SQ: [[[i32; 64]; 6]; 2] = {
+    let mut table = [[[0i32; 64]; 6]; 2];
+    let mut ci = 0;
+    while ci < 2 {
+        let mut ri = 0;
+        while ri < 6 {
+            let mut sq = 0;
+            while sq < 64 {
+                let idx = if ci == 0 { sq ^ 56 } else { sq };
+                table[ci][ri][sq] = MG_VALUE[ri] + PST[ri][idx];
+                sq += 1;
+            }
+            ri += 1;
+        }
+        ci += 1;
+    }
+    table
+};
+
+const EG_PIECE_SQ: [[[i32; 64]; 6]; 2] = {
+    let mut table = [[[0i32; 64]; 6]; 2];
+    let mut ci = 0;
+    while ci < 2 {
+        let mut ri = 0;
+        while ri < 6 {
+            let mut sq = 0;
+            while sq < 64 {
+                let idx = if ci == 0 { sq ^ 56 } else { sq };
+                let pst_val = if ri == 5 { KING_EG_PST[idx] } else { PST[ri][idx] };
+                table[ci][ri][sq] = EG_VALUE[ri] + pst_val;
+                sq += 1;
+            }
+            ri += 1;
+        }
+        ci += 1;
+    }
+    table
+};
+
 /// Game phase weight of each piece (24 = full material).
 const PHASE_WEIGHT: [i32; 6] = [0, 1, 1, 2, 4, 0];
 const TOTAL_PHASE: i32 = 24;
@@ -187,18 +230,20 @@ const PASSED_MASKS: [[u64; 64]; 2] = {
     masks
 };
 
-#[inline]
-fn role_index(role: Role) -> usize {
-    role as usize - 1
-}
-
-/// Index into a rank-8-first table for a piece of `color` standing on `sq`.
-#[inline]
-fn pst_index(sq: Square, color: Color) -> usize {
-    match color {
-        Color::White => sq as usize ^ 56,
-        Color::Black => sq as usize,
+/// Late Move Reductions lookup table, initialized once and shared across all searches.
+static LMR_TABLE: LazyLock<[[i32; 64]; 64]> = LazyLock::new(|| {
+    let mut lmr = [[0i32; 64]; 64];
+    for (d, row) in lmr.iter_mut().enumerate().skip(1) {
+        for (m, cell) in row.iter_mut().enumerate().skip(1) {
+            *cell = (0.75 + (d as f64).ln() * (m as f64).ln() / 2.25) as i32;
+        }
     }
+    lmr
+});
+
+#[inline]
+const fn role_index(role: Role) -> usize {
+    role as usize - 1
 }
 
 // ---------------------------------------------------------------------------
@@ -221,66 +266,67 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
         };
         let own_pawns = pawns[ci];
         let enemy_pawns = pawns[1 - ci];
-
         let mut side_mg = 0;
         let mut side_eg = 0;
 
+        // Material + piece-square values come from the tables precomputed above
         for role in Role::ALL {
             let ri = role_index(role);
             let bb = board.by_piece(role.of(color));
-            let count = bb.count() as i32;
-            phase += PHASE_WEIGHT[ri] * count;
+            phase += PHASE_WEIGHT[ri] * bb.count() as i32;
 
+            let mg_pst = &MG_PIECE_SQ[ci][ri];
+            let eg_pst = &EG_PIECE_SQ[ci][ri];
             for sq in bb {
-                let idx = pst_index(sq, color);
-                side_mg += MG_VALUE[ri] + PST[ri][idx];
-                side_eg +=
-                    EG_VALUE[ri] + if role == Role::King { KING_EG_PST[idx] } else { PST[ri][idx] };
-
-                match role {
-                    Role::Pawn => {
-                        let rank = sq as usize / 8;
-                        let rel_rank = if color == Color::White { rank } else { 7 - rank };
-                        if PASSED_MASKS[ci][sq as usize] & enemy_pawns == 0 {
-                            side_mg += PASSED_MG[rel_rank];
-                            side_eg += PASSED_EG[rel_rank];
-                        }
-                    }
-                    Role::Rook => {
-                        let file_mask = FILE_MASKS[sq as usize % 8];
-                        if own_pawns & file_mask == 0 {
-                            let bonus = if enemy_pawns & file_mask == 0 {
-                                ROOK_OPEN_FILE
-                            } else {
-                                ROOK_SEMI_OPEN_FILE
-                            };
-                            side_mg += bonus;
-                            side_eg += bonus;
-                        }
-                    }
-                    _ => {}
-                }
+                let s = sq as usize;
+                side_mg += mg_pst[s];
+                side_eg += eg_pst[s];
             }
+        }
 
-            if role == Role::Bishop && count >= 2 {
-                side_mg += BISHOP_PAIR_MG;
-                side_eg += BISHOP_PAIR_EG;
+        // Bishop pair
+        if board.by_piece(Role::Bishop.of(color)).count() >= 2 {
+            side_mg += BISHOP_PAIR_MG;
+            side_eg += BISHOP_PAIR_EG;
+        }
+
+        // Passed pawns
+        for sq in board.by_piece(Role::Pawn.of(color)) {
+            let s = sq as usize;
+            if PASSED_MASKS[ci][s] & enemy_pawns == 0 {
+                let rank = s / 8;
+                let rel_rank = if ci == 0 { rank } else { 7 - rank };
+                side_mg += PASSED_MG[rel_rank];
+                side_eg += PASSED_EG[rel_rank];
+            }
+        }
+
+        // Rook on open / semi-open files
+        for sq in board.by_piece(Role::Rook.of(color)) {
+            let file_mask = FILE_MASKS[sq as usize % 8];
+            if own_pawns & file_mask == 0 {
+                let bonus =
+                    if enemy_pawns & file_mask == 0 { ROOK_OPEN_FILE } else { ROOK_SEMI_OPEN_FILE };
+                side_mg += bonus;
+                side_eg += bonus;
             }
         }
 
         // Pawn structure: doubled and isolated pawns
-        for file in 0..8 {
-            let on_file = (own_pawns & FILE_MASKS[file]).count_ones() as i32;
-            if on_file == 0 {
-                continue;
-            }
-            if on_file > 1 {
-                side_mg -= DOUBLED_PAWN.0 * (on_file - 1);
-                side_eg -= DOUBLED_PAWN.1 * (on_file - 1);
-            }
-            if own_pawns & ADJACENT_FILE_MASKS[file] == 0 {
-                side_mg -= ISOLATED_PAWN.0 * on_file;
-                side_eg -= ISOLATED_PAWN.1 * on_file;
+        if own_pawns != 0 {
+            for file in 0..8 {
+                let on_file = (own_pawns & FILE_MASKS[file]).count_ones() as i32;
+                if on_file == 0 {
+                    continue;
+                }
+                if on_file > 1 {
+                    side_mg -= DOUBLED_PAWN.0 * (on_file - 1);
+                    side_eg -= DOUBLED_PAWN.1 * (on_file - 1);
+                }
+                if own_pawns & ADJACENT_FILE_MASKS[file] == 0 {
+                    side_mg -= ISOLATED_PAWN.0 * on_file;
+                    side_eg -= ISOLATED_PAWN.1 * on_file;
+                }
             }
         }
 
@@ -333,6 +379,17 @@ fn hash_after(parent: &Chess, parent_hash: u64, m: Move, child: &Chess) -> u64 {
     }
 }
 
+/// True if the side to move has any pawn on its 7th rank (able to promote in 1 ply).
+#[inline]
+fn has_promotable_pawns(pos: &Chess) -> bool {
+    let turn = pos.turn();
+    let promo_rank = match turn {
+        Color::White => 0x00FF_0000_0000_0000u64,
+        Color::Black => 0x0000_0000_0000_FF00u64,
+    };
+    (u64::from(pos.board().by_piece(Role::Pawn.of(turn))) & promo_rank) != 0
+}
+
 // ---------------------------------------------------------------------------
 // Transposition table (lock-free, shareable between threads)
 // ---------------------------------------------------------------------------
@@ -349,6 +406,7 @@ struct TtEntry {
     bound: u8,
 }
 
+#[repr(C, align(16))]
 struct TtSlot {
     /// `hash ^ data`, so that torn reads from concurrent writers are detected.
     key: AtomicU64,
@@ -387,6 +445,21 @@ impl Tt {
         self.age.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Prefetches the cache line for `hash` into L1 cache.
+    #[inline]
+    fn prefetch(&self, hash: u64) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `hash as usize & self.mask` is always in bounds of `self.slots`,
+        // and `_mm_prefetch` is a safe hardware hint even for invalid addresses.
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let ptr = self.slots.as_ptr().add(hash as usize & self.mask).cast::<i8>();
+            _mm_prefetch(ptr, _MM_HINT_T0);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = hash;
+    }
+
     #[inline]
     fn probe(&self, hash: u64) -> Option<TtEntry> {
         let slot = &self.slots[hash as usize & self.mask];
@@ -407,7 +480,6 @@ impl Tt {
     fn store(&self, hash: u64, mv: u16, score: i32, depth: i32, bound: u8) {
         let slot = &self.slots[hash as usize & self.mask];
         let age = self.age.load(Ordering::Relaxed);
-
         let old_data = slot.data.load(Ordering::Relaxed);
         let mut mv = mv;
         if old_data != 0 {
@@ -424,7 +496,6 @@ impl Tt {
                 mv = (old_data & 0xFFFF) as u16;
             }
         }
-
         let data = u64::from(mv)
             | (u64::from(score as i16 as u16) << 16)
             | ((depth.clamp(0, 255) as u64) << 32)
@@ -437,6 +508,7 @@ impl Tt {
 }
 
 /// Selection-sort step: moves the best-scored move among `i..` to index `i`.
+#[inline]
 fn pick_best(moves: &mut [Move], scores: &mut [i32], i: usize) {
     let mut best = i;
     for j in i + 1..moves.len() {
@@ -543,17 +615,11 @@ struct Searcher<'a> {
     history: Vec<i32>,
     /// Zobrist hashes of the positions on the current search path.
     path: Vec<u64>,
-    lmr: [[i32; 64]; 64],
+    lmr: &'static [[i32; 64]; 64],
 }
 
 impl<'a> Searcher<'a> {
     fn new(shared: &'a SharedSearch<'a>, thread_id: usize) -> Self {
-        let mut lmr = [[0i32; 64]; 64];
-        for (d, row) in lmr.iter_mut().enumerate().skip(1) {
-            for (m, cell) in row.iter_mut().enumerate().skip(1) {
-                *cell = (0.75 + (d as f64).ln() * (m as f64).ln() / 2.25) as i32;
-            }
-        }
         Self {
             shared,
             thread_id,
@@ -562,7 +628,7 @@ impl<'a> Searcher<'a> {
             killers: [[0; 2]; MAX_PLY],
             history: vec![0; 2 * 64 * 64],
             path: Vec::with_capacity(MAX_PLY + 8),
-            lmr,
+            lmr: &LMR_TABLE,
         }
     }
 
@@ -668,31 +734,66 @@ impl<'a> Searcher<'a> {
             best = stand_pat;
         }
 
-        let mut moves = pos.legal_moves();
-        if in_check && moves.is_empty() {
-            return -(MATE - ply as i32);
-        }
-        if ply >= MAX_PLY - 1 {
-            return evaluate_position(pos);
+        let mut moves;
+        let mut scores_buf = [MaybeUninit::<i32>::uninit(); 256];
+        let count;
+
+        if in_check {
+            moves = pos.legal_moves();
+            if moves.is_empty() {
+                return -(MATE - ply as i32);
+            }
+            if ply >= MAX_PLY - 1 {
+                return evaluate_position(pos);
+            }
+            count = moves.len();
+            for i in 0..count {
+                scores_buf[i].write(self.score_move(pos, moves[i], 0, MAX_PLY));
+            }
+        } else if has_promotable_pawns(pos) {
+            moves = pos.legal_moves();
+            let mut c = 0;
+            for i in 0..moves.len() {
+                let m = moves[i];
+                if m.is_capture() || m.is_promotion() {
+                    let gain = m.capture().map_or(0, |r| MG_VALUE[role_index(r)])
+                        + m.promotion().map_or(0, |r| MG_VALUE[role_index(r)] - MG_VALUE[0]);
+                    if stand_pat + gain + 200 < alpha {
+                        continue;
+                    }
+                    moves.swap(c, i);
+                    scores_buf[c].write(self.score_move(pos, m, 0, MAX_PLY));
+                    c += 1;
+                }
+            }
+            count = c;
+        } else {
+            // Fast path: no pawn can promote, so legal captures are all qsearch needs.
+            moves = pos.capture_moves();
+            let mut c = 0;
+            for i in 0..moves.len() {
+                let m = moves[i];
+                let gain = m.capture().map_or(0, |r| MG_VALUE[role_index(r)]);
+                if stand_pat + gain + 200 < alpha {
+                    continue;
+                }
+                moves.swap(c, i);
+                scores_buf[c].write(self.score_move(pos, m, 0, MAX_PLY));
+                c += 1;
+            }
+            count = c;
         }
 
-        let mut scores = [0i32; 256];
-        let mut count = 0;
-        for i in 0..moves.len() {
-            let m = moves[i];
-            if in_check || m.is_capture() || m.is_promotion() {
-                moves.swap(count, i);
-                scores[count] = self.score_move(pos, m, 0, MAX_PLY);
-                count += 1;
-            }
-        }
+        // SAFETY: `scores_buf[0..count]` has been initialized in the branches above.
+        let scores =
+            unsafe { std::slice::from_raw_parts_mut(scores_buf.as_mut_ptr().cast::<i32>(), count) };
 
         for i in 0..count {
-            pick_best(&mut moves[..count], &mut scores[..count], i);
+            pick_best(&mut moves[..count], scores, i);
             let m = moves[i];
 
             if !in_check {
-                // Delta pruning
+                // Re-check delta pruning in case `alpha` was raised by a previous capture
                 let gain = m.capture().map_or(0, |r| MG_VALUE[role_index(r)])
                     + m.promotion().map_or(0, |r| MG_VALUE[role_index(r)] - MG_VALUE[0]);
                 if stand_pat + gain + 200 < alpha {
@@ -705,7 +806,6 @@ impl<'a> Searcher<'a> {
             if self.stopped {
                 return 0;
             }
-
             if score > best {
                 best = score;
                 if score > alpha {
@@ -716,7 +816,6 @@ impl<'a> Searcher<'a> {
                 }
             }
         }
-
         best
     }
 
@@ -761,6 +860,11 @@ impl<'a> Searcher<'a> {
             return self.qsearch(pos, alpha, beta, ply);
         }
 
+        // When not in check, 50-move rule is always a draw (0), as stalemate also scores 0.
+        if !in_check && pos.halfmoves() >= 100 {
+            return 0;
+        }
+
         // Transposition table probe
         let mut tt_move = 0u16;
         if let Some(e) = self.shared.tt.probe(hash) {
@@ -776,23 +880,15 @@ impl<'a> Searcher<'a> {
             }
         }
 
-        let mut moves = pos.legal_moves();
-        if moves.is_empty() {
-            return if in_check { -(MATE - ply as i32) } else { 0 };
-        }
-        if pos.halfmoves() >= 100 {
-            return 0;
-        }
-
         let static_eval = if in_check { -INF } else { evaluate_position(pos) };
 
         if !is_pv && !in_check && beta.abs() < MATE_BOUND {
-            // Reverse futility pruning
+            // Reverse futility pruning (before generating legal moves)
             if depth <= 4 && static_eval - 90 * depth >= beta {
                 return static_eval - 90 * depth;
             }
 
-            // Null move pruning
+            // Null move pruning (before generating legal moves)
             if allow_null
                 && depth >= 3
                 && static_eval >= beta
@@ -803,6 +899,7 @@ impl<'a> Searcher<'a> {
                 if let Some(ep) = pos.ep_square(EP_MODE) {
                     null_hash ^= Zobrist64::zobrist_for_en_passant_file(ep.file()).0;
                 }
+                self.shared.tt.prefetch(null_hash);
                 let reduction = 2 + depth / 4;
                 self.path.push(null_hash);
                 let score = -self.search(
@@ -824,17 +921,28 @@ impl<'a> Searcher<'a> {
             }
         }
 
+        let mut moves = pos.legal_moves();
+        if moves.is_empty() {
+            return if in_check { -(MATE - ply as i32) } else { 0 };
+        }
+        if in_check && pos.halfmoves() >= 100 {
+            return 0;
+        }
+
         // Internal iterative reduction
         if tt_move == 0 && depth >= 5 {
             depth -= 1;
         }
 
-        // Order moves
+        // Order moves without zero-initializing the unused tail of the 256-element buffer
         let n = moves.len();
-        let mut scores = [0i32; 256];
+        let mut scores_buf = [MaybeUninit::<i32>::uninit(); 256];
         for i in 0..n {
-            scores[i] = self.score_move(pos, moves[i], tt_move, ply);
+            scores_buf[i].write(self.score_move(pos, moves[i], tt_move, ply));
         }
+        // SAFETY: `scores_buf[0..n]` has just been initialized above.
+        let scores =
+            unsafe { std::slice::from_raw_parts_mut(scores_buf.as_mut_ptr().cast::<i32>(), n) };
 
         let orig_alpha = alpha;
         let mut best = -INF;
@@ -845,11 +953,9 @@ impl<'a> Searcher<'a> {
         let color = pos.turn();
 
         for i in 0..n {
-            pick_best(&mut moves, &mut scores[..n], i);
+            pick_best(&mut moves, scores, i);
             let m = moves[i];
-
             let is_quiet = !m.is_capture() && !m.is_promotion();
-
             let child = child_of(pos, m);
             let gives_check = child.is_check();
 
@@ -866,9 +972,10 @@ impl<'a> Searcher<'a> {
             }
 
             let child_hash = hash_after(pos, hash, m, &child);
+            self.shared.tt.prefetch(child_hash);
             self.path.push(child_hash);
-
             let new_depth = depth - 1;
+
             let score;
             if searched == 0 {
                 score = -self.search(&child, child_hash, new_depth, -beta, -alpha, ply + 1, true);
@@ -881,6 +988,7 @@ impl<'a> Searcher<'a> {
                     }
                     reduction = reduction.clamp(0, new_depth - 1);
                 }
+
                 let mut s = -self.search(
                     &child,
                     child_hash,
@@ -911,8 +1019,8 @@ impl<'a> Searcher<'a> {
             if self.stopped {
                 return 0;
             }
-            searched += 1;
 
+            searched += 1;
             if score > best {
                 best = score;
                 best_move = encode_move(m);
@@ -935,7 +1043,6 @@ impl<'a> Searcher<'a> {
                     }
                 }
             }
-
             if is_quiet && quiet_count < quiets_tried.len() {
                 quiets_tried[quiet_count] = m;
                 quiet_count += 1;
@@ -950,7 +1057,6 @@ impl<'a> Searcher<'a> {
             BOUND_UPPER
         };
         self.shared.tt.store(hash, best_move, score_to_tt(best, ply), depth, bound);
-
         best
     }
 
@@ -993,6 +1099,7 @@ impl<'a> Searcher<'a> {
                 let m = root_moves[idx].0;
                 let child = child_of(root, m);
                 let child_hash = hash_after(root, root_hash, m, &child);
+                self.shared.tt.prefetch(child_hash);
                 self.path.push(child_hash);
 
                 let score = if idx == 0 {
@@ -1005,13 +1112,13 @@ impl<'a> Searcher<'a> {
                     }
                     s
                 };
+
                 self.path.pop();
 
                 if self.stopped {
                     finished = false;
                     break;
                 }
-
                 if score > alpha {
                     alpha = score;
                     iter_best = Some((idx, score));
@@ -1076,8 +1183,8 @@ impl ChessEngine {
         if let Some(result) = SearchResult::trivial(pos) {
             return result;
         }
-        let start = Instant::now();
 
+        let start = Instant::now();
         self.tt.new_search();
         let shared = SharedSearch {
             tt: &self.tt,
@@ -1106,6 +1213,7 @@ impl ChessEngine {
                         .expect("failed to spawn engine thread")
                 })
                 .collect();
+
             handles
                 .into_iter()
                 .map(|h| h.join().expect("engine thread panicked"))
@@ -1134,8 +1242,8 @@ fn extract_pv(tt: &Tt, root: &Chess, first: Move, root_hash: u64) -> Vec<Move> {
     let mut pos = root.clone();
     let mut hash = root_hash;
     let mut seen = vec![hash];
-
     let mut m = first;
+
     for _ in 0..24 {
         let child = child_of(&pos, m);
         hash = hash_after(&pos, hash, m, &child);
@@ -1222,6 +1330,7 @@ mod tests {
                 "asymmetric evaluation for {fen}"
             );
         }
+
         let start = Chess::default();
         assert_eq!(evaluate_board_white(start.board()), 0);
     }
@@ -1274,6 +1383,7 @@ mod tests {
         let e = tt.probe(0xdead_beef_cafe_f00d).unwrap();
         assert_eq!((e.mv, e.score, e.depth, e.bound), (1234, -77, 9, BOUND_LOWER));
         assert!(tt.probe(0x1111_2222_3333_4444).is_none());
+
         assert_eq!(score_from_tt(score_to_tt(MATE - 5, 3), 3), MATE - 5);
         assert_eq!(score_from_tt(score_to_tt(-MATE + 5, 3), 3), -MATE + 5);
     }
@@ -1311,6 +1421,31 @@ mod tests {
         let mut engine = engine_ms(500);
         let best = engine.search_best_move(&pos).unwrap();
         assert_eq!(uci(best).get(0..2), Some("d4"));
+    }
+
+    #[test]
+    fn test_qsearch_capture_generation_matches_full_move_generation() {
+        // (fen, a pawn of the side to move stands on its 7th rank)
+        let cases = [
+            ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", false),
+            ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", false),
+            ("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3", false),
+            ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", false),
+            ("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", true),
+            ("r2q1rk1/pP1p2pp/Q4n2/bbp1p3/Np6/1B3NBn/pPPP1PPP/R3K2R b KQ - 0 1", true),
+            ("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", true),
+            ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", false),
+        ];
+        for (fen, promotable) in cases {
+            let pos = position(fen);
+            assert_eq!(has_promotable_pawns(&pos), promotable, "{fen}");
+            let mut fast: Vec<Move> = pos.capture_moves().into_iter().collect();
+            let mut full: Vec<Move> =
+                pos.legal_moves().into_iter().filter(|m| m.is_capture()).collect();
+            fast.sort_by_key(|&m| encode_move(m));
+            full.sort_by_key(|&m| encode_move(m));
+            assert_eq!(fast, full, "captures differ for {fen}");
+        }
     }
 
     #[test]

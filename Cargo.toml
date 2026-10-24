@@ -16,7 +16,7 @@ eframe = { version = "0.37", default-features = false, features = [
 # Direct dependency only to enable the bundled monochrome emoji font, which
 # contains the chess glyphs (♚ ♛ ♜ ♝ ♞ ♟) and 🔄 used by the UI.
 egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
-shakmaty = "0.30"
+shakmaty = "0.30.2"
 
 [profile.release]
 opt-level = 3
@@ -27,9 +27,12 @@ strip = "symbols"
 debug = false
 incremental = false
 
-# Faster local iteration, still reasonably quick engine in debug-ish builds.
-[profile.dev.package."*"]
-opt-level = 2
-
-[profile.dev]
-opt-level = 1
+# Profile used ONLY for tests (local `cargo tr` and CI). It is still optimised
+# (the engine tests are time-limited searches), but skips fat LTO and uses many
+# codegen units, so it compiles much faster than `release`. The shipped binary
+# is always built with `[profile.release]`.
+[profile.ci]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+strip = "none"

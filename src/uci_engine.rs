@@ -8,7 +8,8 @@ use crate::engine::{MATE, SearchResult};
 use shakmaty::fen::Fen;
 use shakmaty::uci::UciMove;
 use shakmaty::{Chess, EnPassantMode, Position};
-use std::io::{BufRead, BufReader, Write};
+use std::fmt::Arguments;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,11 +51,13 @@ pub fn hash_for(think: Duration, threads: usize) -> usize {
 
 /// Build flavours of Reckless that this CPU can run, fastest first (`generic` always works).
 fn cpu_tiers() -> Vec<&'static str> {
-    let mut tiers = Vec::new();
+    let mut tiers = Vec::with_capacity(3);
     #[cfg(target_arch = "x86_64")]
     {
         macro_rules! has {
-            ($($feature:tt),+) => { true $(&& std::arch::is_x86_feature_detected!($feature))+ };
+            ($($feature:tt),+) => {
+                true $(&& std::arch::is_x86_feature_detected!($feature))+
+            };
         }
         // x86-64-v3 (`-avx2` builds), then Ice Lake / Zen 4 or newer (`-avx512` builds).
         let avx2 = has!("avx2", "bmi1", "bmi2", "fma", "lzcnt");
@@ -92,7 +95,6 @@ fn program_dir() -> Option<PathBuf> {
 /// folder of this program and its `engines` sub-folder, fastest CPU build first.
 pub fn find_reckless_candidates() -> Vec<PathBuf> {
     let mut found = Vec::new();
-
     if let Some(path) = std::env::var_os(ENGINE_PATH_ENV).map(PathBuf::from)
         && path.is_file()
     {
@@ -100,12 +102,16 @@ pub fn find_reckless_candidates() -> Vec<PathBuf> {
     }
 
     let (platform, ext) = if cfg!(windows) { ("windows", ".exe") } else { ("linux", "") };
-    let mut names: Vec<String> =
-        cpu_tiers().iter().map(|tier| format!("reckless-{platform}-{tier}{ext}")).collect();
+    let tiers = cpu_tiers();
+    let mut names = Vec::with_capacity(tiers.len() + 1);
+    for tier in tiers {
+        names.push(format!("reckless-{platform}-{tier}{ext}"));
+    }
     names.push(format!("reckless{ext}"));
 
     if let Some(dir) = program_dir() {
-        for folder in [dir.clone(), dir.join("engines")] {
+        let engines_dir = dir.join("engines");
+        for folder in [&dir, &engines_dir] {
             for name in &names {
                 let candidate = folder.join(name);
                 if candidate.is_file() && !found.contains(&candidate) {
@@ -114,7 +120,6 @@ pub fn find_reckless_candidates() -> Vec<PathBuf> {
             }
         }
     }
-
     found
 }
 
@@ -126,7 +131,9 @@ fn syzygy_dir() -> Option<PathBuf> {
 
 pub struct UciEngine {
     child: Child,
-    stdin: ChildStdin,
+    /// Buffered, so that every command (a `write_fmt` is many small writes) reaches the
+    /// pipe as one single write when `send_fmt` flushes it.
+    stdin: BufWriter<ChildStdin>,
     lines: Receiver<String>,
     name: String,
     threads: usize,
@@ -171,7 +178,7 @@ impl UciEngine {
         // If the handshake fails, dropping `engine` kills the child process.
         let mut engine = Self {
             child,
-            stdin,
+            stdin: BufWriter::new(stdin),
             lines: rx,
             name: String::new(),
             threads: threads.max(1),
@@ -193,11 +200,13 @@ impl UciEngine {
         })?;
         self.name = if name.is_empty() { "UCI engine".to_string() } else { name };
 
-        self.send(&format!("setoption name Threads value {}", self.threads))?;
-        self.send(&format!("setoption name Hash value {}", self.hash_mb))?;
+        let threads = self.threads;
+        let hash_mb = self.hash_mb;
+        self.send_fmt(format_args!("setoption name Threads value {threads}"))?;
+        self.send_fmt(format_args!("setoption name Hash value {hash_mb}"))?;
         self.send("setoption name MoveOverhead value 10")?;
         if let Some(dir) = syzygy_dir() {
-            self.send(&format!("setoption name SyzygyPath value {}", dir.display()))?;
+            self.send_fmt(format_args!("setoption name SyzygyPath value {}", dir.display()))?;
         }
         self.ready()?;
 
@@ -219,7 +228,14 @@ impl UciEngine {
     }
 
     fn send(&mut self, command: &str) -> Result<(), String> {
-        writeln!(self.stdin, "{command}")
+        self.send_fmt(format_args!("{command}"))
+    }
+
+    /// Writes one command line to the engine without heap-allocating a `String`.
+    fn send_fmt(&mut self, args: Arguments<'_>) -> Result<(), String> {
+        self.stdin
+            .write_fmt(args)
+            .and_then(|()| self.stdin.write_all(b"\n"))
             .and_then(|()| self.stdin.flush())
             .map_err(|e| format!("cannot talk to the engine: {e}"))
     }
@@ -233,7 +249,7 @@ impl UciEngine {
     /// Resizes the transposition table (which also clears it) when the size changes.
     fn set_hash(&mut self, mb: usize) -> Result<(), String> {
         if mb != self.hash_mb {
-            self.send(&format!("setoption name Hash value {mb}"))?;
+            self.send_fmt(format_args!("setoption name Hash value {mb}"))?;
             self.ready()?;
             self.hash_mb = mb;
         }
@@ -277,19 +293,22 @@ impl UciEngine {
         }
 
         self.set_hash(hash_for(think, self.threads))?;
+
         let start = Instant::now();
         while self.lines.try_recv().is_ok() {} // forget anything left over
 
         let fen = Fen::from_position(pos, EnPassantMode::Legal);
-        self.send(&format!("position fen {fen}"))?;
-        self.send(&format!("go movetime {}", think.as_millis().max(1)))?;
+        self.send_fmt(format_args!("position fen {fen}"))?;
+        self.send_fmt(format_args!("go movetime {}", think.as_millis().max(1)))?;
 
         let mut deadline = start + think + ANSWER_GRACE;
         let mut stop_sent = false;
         let mut depth = 0;
         let mut score = 0;
         let mut nodes = 0;
-        let mut pv_text: Vec<String> = Vec::new();
+        // Keep the last `info` line that contained a PV by moving the owned String
+        // rather than allocating a new Vec<String> on every intermediate depth.
+        let mut last_pv_line = String::new();
 
         let best = loop {
             if !stop_sent && stop.load(Ordering::Relaxed) {
@@ -306,13 +325,16 @@ impl UciEngine {
                     if let Some(rest) = line.strip_prefix("bestmove") {
                         break rest.split_whitespace().next().unwrap_or("0000").to_string();
                     }
-                    if let Some(info) = parse_info(&line) {
+                    let has_pv = if let Some(info) = parse_info(&line) {
                         depth = info.depth.unwrap_or(depth);
                         nodes = info.nodes.unwrap_or(nodes);
                         score = info.score.unwrap_or(score);
-                        if !info.pv.is_empty() {
-                            pv_text = info.pv;
-                        }
+                        !info.pv.is_empty()
+                    } else {
+                        false
+                    };
+                    if has_pv {
+                        last_pv_line = line;
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -321,6 +343,7 @@ impl UciEngine {
                 }
             }
         };
+
         self.last_used = Instant::now();
 
         let best_move = if best == "0000" || best == "(none)" {
@@ -335,14 +358,16 @@ impl UciEngine {
             )
         };
 
-        // Follow the principal variation as far as it stays legal.
+        // Follow the principal variation from the final PV line as far as it stays legal.
         let mut pv = Vec::new();
-        let mut line_pos = pos.clone();
-        for text in &pv_text {
-            let Ok(uci) = text.parse::<UciMove>() else { break };
-            let Ok(m) = uci.to_move(&line_pos) else { break };
-            line_pos.play_unchecked(m);
-            pv.push(m);
+        if let Some(info) = parse_info(&last_pv_line) {
+            let mut line_pos = pos.clone();
+            for text in info.pv {
+                let Ok(uci) = text.parse::<UciMove>() else { break };
+                let Ok(m) = uci.to_move(&line_pos) else { break };
+                line_pos.play_unchecked(m);
+                pv.push(m);
+            }
         }
         if pv.is_empty() {
             pv.extend(best_move);
@@ -361,17 +386,17 @@ impl Drop for UciEngine {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct InfoLine {
+struct InfoLine<'a> {
     depth: Option<u32>,
     /// Centipawns, or a mate score in the same encoding the built-in engine uses.
     score: Option<i32>,
     nodes: Option<u64>,
-    pv: Vec<String>,
+    pv: Vec<&'a str>,
 }
 
 /// Parses an `info ...` line. Returns `None` for free-text `info string` lines and
 /// for lines about secondary variations.
-fn parse_info(line: &str) -> Option<InfoLine> {
+fn parse_info(line: &str) -> Option<InfoLine<'_>> {
     let mut tokens = line.split_whitespace().peekable();
     if tokens.next() != Some("info") || tokens.peek() == Some(&"string") {
         return None;
@@ -379,6 +404,7 @@ fn parse_info(line: &str) -> Option<InfoLine> {
 
     let mut info = InfoLine::default();
     let mut is_bound = false;
+
     while let Some(token) = tokens.next() {
         match token {
             "depth" => info.depth = tokens.next().and_then(|v| v.parse().ok()),
@@ -391,16 +417,16 @@ fn parse_info(line: &str) -> Option<InfoLine> {
             "score" => match tokens.next() {
                 Some("cp") => info.score = tokens.next().and_then(|v| v.parse().ok()),
                 Some("mate") => {
-                    info.score =
-                        tokens.next().and_then(|v| v.parse::<i32>().ok()).map(mate_to_score);
+                    info.score = tokens.next().and_then(|v| v.parse().ok()).map(mate_to_score);
                 }
                 _ => {}
             },
             "lowerbound" | "upperbound" => is_bound = true,
-            "pv" => info.pv = tokens.by_ref().map(str::to_string).collect(),
+            "pv" => info.pv = tokens.by_ref().collect(),
             _ => {}
         }
     }
+
     if is_bound {
         // A bound is not a real score; keep depth, nodes and the line only.
         info.score = None;
@@ -517,6 +543,7 @@ mod tests {
         let Some(path) = engine_path() else { return };
         let mut engine = UciEngine::start(&path, 1).expect("engine starts");
         let stop = AtomicBool::new(false);
+
         for fen in [
             "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 1",
             "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3",
@@ -532,6 +559,7 @@ mod tests {
     fn test_real_engine_stop_flag_ends_the_search_early_and_engine_stays_usable() {
         let Some(path) = engine_path() else { return };
         let mut engine = UciEngine::start(&path, 1).expect("engine starts");
+
         let stop = Arc::new(AtomicBool::new(false));
         let setter = {
             let stop = Arc::clone(&stop);
@@ -540,6 +568,7 @@ mod tests {
                 stop.store(true, Ordering::Relaxed);
             })
         };
+
         let start = Instant::now();
         let result =
             engine.search(&Chess::default(), Duration::from_secs(30), &stop).expect("search works");
@@ -559,6 +588,7 @@ mod tests {
         let Some(path) = engine_path() else { return };
         let mut engine = UciEngine::start(&path, 1).expect("engine starts");
         let stop = AtomicBool::new(false);
+
         let mated = position("R5k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1");
         let result =
             engine.search(&mated, Duration::from_millis(200), &stop).expect("search works");
@@ -570,6 +600,7 @@ mod tests {
         let result = engine.search(&forced, Duration::from_secs(10), &stop).expect("forced move");
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(result.best_move.is_some());
+
         let normal = engine
             .search(&Chess::default(), Duration::from_millis(200), &stop)
             .expect("engine is still alive");
