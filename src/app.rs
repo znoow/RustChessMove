@@ -483,9 +483,29 @@ impl RustChessMoveApp {
         })
     }
 
+    /// The side whose king is checkmated on the board, if any. Each side is tried as the one
+    /// to move: the checkmated side is always a valid "side to move", whoever's turn it is.
+    fn checkmated_side(&self) -> Option<Color> {
+        Color::ALL
+            .into_iter()
+            .find(|&color| self.position_for(color).is_ok_and(|pos| pos.is_checkmate()))
+    }
+
     /// Trigger calculation in background thread strictly when 'Calculate next move' is clicked
     fn calculate_next_move(&mut self, ctx: &egui::Context) {
         if self.is_calculating() {
+            return;
+        }
+
+        // A checkmate is the end of the game: there is no move to calculate, and with the
+        // mated side's king in check the position would otherwise be reported as illegal.
+        if let Some(loser) = self.checkmated_side() {
+            self.selection_cache = None;
+            self.status_message = format!(
+                "Checkmate! {:?} delivered mate - the {loser:?} king is checkmated. \
+                 Game over, there is no next move to calculate.",
+                !loser
+            );
             return;
         }
 
@@ -559,11 +579,24 @@ impl RustChessMoveApp {
         }
     }
 
-    /// Picks the legal move from `from` to `to`; promotions default to a queen.
+    /// Square the moving piece really lands on. shakmaty reports a castling move as "king
+    /// takes own rook", so for castling this is the king's destination (g- or c-file).
+    fn move_target(m: &Move) -> Square {
+        match *m {
+            Move::Castle { king, rook } => {
+                let file = if rook > king { File::G } else { File::C };
+                Square::from_coords(file, king.rank())
+            }
+            _ => m.to(),
+        }
+    }
+
+    /// Picks the legal move from `from` to `to`; promotions default to a queen. Castling is
+    /// picked by the square the king lands on.
     fn find_legal_move(legal_moves: &MoveList, from: Square, to: Square) -> Option<Move> {
         legal_moves
             .iter()
-            .filter(|m| m.from() == Some(from) && m.to() == to)
+            .filter(|m| m.from() == Some(from) && Self::move_target(m) == to)
             .max_by_key(|m| m.promotion().map_or(0, |r| r as u8))
             .copied()
     }
@@ -843,8 +876,11 @@ impl RustChessMoveApp {
         // Moves are generated for the color of the selected piece, whoever is on turn.
         let legal_moves =
             self.position_for(piece.color).map(|pos| pos.legal_moves()).unwrap_or_default();
-        let dests: Bitboard =
-            legal_moves.iter().filter(|m| m.from() == Some(sel_sq)).map(|m| m.to()).collect();
+        let dests: Bitboard = legal_moves
+            .iter()
+            .filter(|m| m.from() == Some(sel_sq))
+            .map(Self::move_target)
+            .collect();
         self.selection_cache = Some((sel_sq, legal_moves, dests));
     }
 
@@ -1066,13 +1102,9 @@ impl RustChessMoveApp {
                     painter.rect_filled(sq_rect, 0.0, selected_square_color);
                 }
 
-                // Coordinate annotations on board edges. They are drawn BEFORE the piece,
-                // so a piece standing on the square covers them.
-                let label_color = if (row + col) % 2 == 0 {
-                    dark_square_color
-                } else {
-                    light_square_color
-                };
+                // Coordinate annotations on board edges
+                let label_color =
+                    if (row + col) % 2 == 0 { dark_square_color } else { light_square_color };
 
                 // Ranks: top-left corner; files: bottom-right corner (point-symmetric,
                 // same 4 px distance from the square edges).
@@ -1115,7 +1147,7 @@ impl RustChessMoveApp {
         if let Some((drag_piece, _)) = self.dragged_piece
             && let Some(pos) = self.dragged_pos
         {
-            Self::draw_piece(&painter, pos, drag_piece, square_size * 1.175);
+            Self::draw_piece(&painter, pos, drag_piece, square_size * 1.16);
         }
     }
 
@@ -1282,8 +1314,8 @@ impl RustChessMoveApp {
                 // text font, which pushed the whole label off-centre inside a normal
                 // button. Icon and text are laid out separately, each centred on the
                 // vertical middle of the button.
-                let calculate = egui::Button::new("")
-                    .min_size(Vec2::new(calc_width, CALCULATE_BUTTON_HEIGHT));
+                let calculate =
+                    egui::Button::new("").min_size(Vec2::new(calc_width, CALCULATE_BUTTON_HEIGHT));
                 let response = ui.add_enabled(!self.is_calculating(), calculate);
                 Self::paint_calculate_caption(ui, &response);
                 if response.clicked() {
@@ -1621,6 +1653,101 @@ mod tests {
         // Place piece on E4 freely
         app.board.set_piece_at(Square::E4, piece);
         assert_eq!(app.board.piece_at(Square::E4), Some(piece));
+    }
+
+    #[test]
+    fn test_calculate_on_checkmate_reports_the_mate() {
+        // Black king h8 mated by Qg7 (supported by Kf6); then White king h1 mated by Qg2.
+        for (loser, winner, pieces) in [
+            (
+                Color::Black,
+                Color::White,
+                [
+                    (Square::H8, Role::King.of(Color::Black)),
+                    (Square::F6, Role::King.of(Color::White)),
+                    (Square::G7, Role::Queen.of(Color::White)),
+                ],
+            ),
+            (
+                Color::White,
+                Color::Black,
+                [
+                    (Square::H1, Role::King.of(Color::White)),
+                    (Square::F3, Role::King.of(Color::Black)),
+                    (Square::G2, Role::Queen.of(Color::Black)),
+                ],
+            ),
+        ] {
+            for engine_color in Color::ALL {
+                let mut app = test_app();
+                app.board = Board::empty();
+                for (sq, piece) in pieces {
+                    app.board.set_piece_at(sq, piece);
+                }
+                app.engine_color = engine_color;
+                assert_eq!(app.checkmated_side(), Some(loser));
+                app.calculate_next_move(&egui::Context::default());
+                assert!(!app.is_calculating());
+                assert!(app.status_message.starts_with("Checkmate!"), "{}", app.status_message);
+                assert!(app.status_message.contains(&format!("{winner:?} delivered mate")));
+            }
+        }
+    }
+
+    #[test]
+    fn test_calculate_after_a_real_game_ends_in_mate() {
+        // Fool's mate played with clicks: 1.f3 e5 2.g4 Qh4#  (Black wins), then the mirror
+        // image: 1.e4 f6 2.d4 g5 3.Qh5# (White wins).
+        let games: [(&[(Square, Square)], &str); 2] = [
+            (
+                &[
+                    (Square::F2, Square::F3),
+                    (Square::E7, Square::E5),
+                    (Square::G2, Square::G4),
+                    (Square::D8, Square::H4),
+                ],
+                "Black delivered mate",
+            ),
+            (
+                &[
+                    (Square::E2, Square::E4),
+                    (Square::F7, Square::F6),
+                    (Square::D2, Square::D4),
+                    (Square::G7, Square::G5),
+                    (Square::D1, Square::H5),
+                ],
+                "White delivered mate",
+            ),
+        ];
+        for (moves, expected) in games {
+            for engine_color in Color::ALL {
+                let mut app = test_app();
+                app.engine_color = engine_color;
+                for &(from, to) in moves {
+                    app.click_square(from);
+                    app.click_square(to);
+                }
+                app.calculate_next_move(&egui::Context::default());
+                assert!(!app.is_calculating());
+                assert!(app.status_message.starts_with("Checkmate!"), "{}", app.status_message);
+                assert!(app.status_message.contains(expected), "{}", app.status_message);
+            }
+        }
+    }
+
+    #[test]
+    fn test_castling_dot_is_on_the_kings_destination() {
+        let mut app = test_app();
+        for sq in [Square::F1, Square::G1, Square::B1, Square::C1, Square::D1] {
+            app.take_piece(sq);
+        }
+        app.click_square(Square::E1);
+        let dests = app.selection_cache.as_ref().map(|(_, _, d)| *d).unwrap();
+        assert!(dests.contains(Square::G1) && dests.contains(Square::C1));
+        assert!(!dests.contains(Square::H1) && !dests.contains(Square::A1));
+        app.click_square(Square::G1);
+        assert_eq!(app.board.piece_at(Square::G1), Some(Role::King.of(Color::White)));
+        assert_eq!(app.board.piece_at(Square::F1), Some(Role::Rook.of(Color::White)));
     }
 
     #[test]
