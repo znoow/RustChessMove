@@ -153,6 +153,9 @@ fn can_place_from_palette(board: &Board, piece: Piece) -> Result<(), String> {
 /// Thinking time of the engine when the program starts.
 const DEFAULT_THINK_TIME_SECS: u64 = 1;
 
+/// Distance (points) of the rank / file labels from the edges of their square.
+const COORD_MARGIN: f32 = 4.0;
+
 /// Zoom of the board and of the palettes (percent of `BASE_BOARD_SIZE`).
 const DEFAULT_BOARD_SCALE_PCT: u32 = 100;
 const MIN_BOARD_SCALE_PCT: u32 = 50;
@@ -642,7 +645,7 @@ impl RustChessMoveApp {
     /// Builds a pre-laid-out `Galley` for each of the 6 chess roles at `square_size`
     /// so we only lay out 6 glyphs per frame instead of up to 32.
     fn layout_role_galleys(painter: &egui::Painter, square_size: f32) -> [Arc<Galley>; 6] {
-        let font = FontId::proportional((square_size * 0.72).round());
+        let font = FontId::proportional((square_size * 0.88).round());
         Role::ALL.map(|role| {
             painter.layout_no_wrap(Self::role_symbol(role).to_owned(), font.clone(), Color32::WHITE)
         })
@@ -694,10 +697,46 @@ impl RustChessMoveApp {
     fn draw_piece(painter: &egui::Painter, center: Pos2, piece: Piece, square_size: f32) {
         let galley = painter.layout_no_wrap(
             Self::role_symbol(piece.role).to_owned(),
-            FontId::proportional((square_size * 0.72).round()),
+            FontId::proportional((square_size * 0.88).round()),
             Color32::WHITE,
         );
         Self::draw_piece_galley(painter, center, piece.color, &galley);
+    }
+
+    /// Paints "♟ Calculate next move" centred (horizontally and vertically) on `response`.
+    fn paint_calculate_caption(ui: &egui::Ui, response: &egui::Response) {
+        let mut color = ui.visuals().strong_text_color();
+        if !response.enabled() {
+            color = ui.visuals().gray_out(color);
+        }
+        let font = FontId::proportional(17.0);
+        let painter = ui.painter();
+        let icon = painter.layout_no_wrap("♟".to_owned(), font.clone(), color);
+        let text = painter.layout_no_wrap("Calculate next move".to_owned(), font, color);
+        let gap = 6.0;
+        let total_w = icon.size().x + gap + text.size().x;
+        let center = response.rect.center();
+        let left = center.x - total_w / 2.0;
+        let icon_pos = egui::pos2(left, center.y - icon.size().y / 2.0);
+        let text_pos = egui::pos2(left + icon.size().x + gap, center.y - text.size().y / 2.0);
+        painter.galley(icon_pos, icon, color);
+        painter.galley(text_pos, text, color);
+    }
+
+    /// Faux-bold text: the same glyph drawn twice, `offset` points apart horizontally.
+    fn bold_text(
+        painter: &egui::Painter,
+        pos: egui::Pos2,
+        anchor: Align2,
+        text: impl ToString,
+        font: FontId,
+        color: Color32,
+        offset: f32,
+    ) {
+        let galley = painter.layout_no_wrap(text.to_string(), font, color);
+        let rect = anchor.anchor_size(pos, galley.size());
+        painter.galley(rect.min, galley.clone(), color);
+        painter.galley(rect.min + Vec2::new(offset, 0.0), galley, color);
     }
 
     /// Renders piece palette with direct drag & drop support
@@ -717,9 +756,12 @@ impl RustChessMoveApp {
                 Color::White => white_galley,
                 Color::Black => black_galley,
             };
-            let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(width, galley.size().y), Sense::hover());
-            ui.painter().galley(rect.min, galley, text_color);
+            // The caption cell is as tall as the tiles and the text is centred in it, so it
+            // lines up vertically with the five piece tiles on its right.
+            let btn_size = Vec2::splat(44.0 * scale);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, btn_size.y), Sense::hover());
+            let text_pos = egui::pos2(rect.min.x, rect.center().y - galley.size().y / 2.0);
+            ui.painter().galley(text_pos, galley, text_color);
 
             // Mirror images of each other: Black pieces on light squares, White
             // pieces on dark squares. The tile itself is the button, so there is no
@@ -730,7 +772,6 @@ impl RustChessMoveApp {
                 (Color32::BLACK, Color32::from_gray(200))
             };
             let btn_font = FontId::proportional((28.0 * scale).round());
-            let btn_size = Vec2::splat(44.0 * scale);
             let stroke = egui::Stroke::new(1.0, Color32::from_gray(110));
 
             for role in PALETTE_ROLES {
@@ -995,7 +1036,9 @@ impl RustChessMoveApp {
 
         // Pre-layout the 6 role glyphs once for the entire 64-square grid
         let role_galleys = Self::layout_role_galleys(&painter, square_size);
-        let coord_font = FontId::proportional(12.0);
+        let coord_font = FontId::proportional(14.0);
+        // egui has no bold font, so the coordinates are drawn twice, one physical pixel apart.
+        let bold_offset = 1.0 / ui.ctx().pixels_per_point();
 
         // Render board grid
         for row in 0..8 {
@@ -1028,22 +1071,34 @@ impl RustChessMoveApp {
                 }
 
                 // Coordinate annotations on board edges
+                let label_color = if (row + col) % 2 == 0 {
+                    dark_square_color
+                } else {
+                    light_square_color
+                };
+
+                // Ranks: top-left corner; files: bottom-right corner (point-symmetric,
+                // same 4 px distance from the square edges).
                 if col == 0 {
-                    painter.text(
-                        sq_rect.min + Vec2::splat(4.0),
+                    Self::bold_text(
+                        &painter,
+                        sq_rect.min + Vec2::splat(COORD_MARGIN),
                         Align2::LEFT_TOP,
                         sq.rank().char(),
                         coord_font.clone(),
-                        Color32::GRAY,
+                        label_color,
+                        bold_offset,
                     );
                 }
                 if row == 7 {
-                    painter.text(
-                        sq_rect.max - Vec2::new(10.0, 14.0),
-                        Align2::LEFT_TOP,
+                    Self::bold_text(
+                        &painter,
+                        sq_rect.max - Vec2::splat(COORD_MARGIN),
+                        Align2::RIGHT_BOTTOM,
                         sq.file().char(),
                         coord_font.clone(),
-                        Color32::GRAY,
+                        label_color,
+                        bold_offset,
                     );
                 }
             }
@@ -1053,7 +1108,7 @@ impl RustChessMoveApp {
         if let Some((drag_piece, _)) = self.dragged_piece
             && let Some(pos) = self.dragged_pos
         {
-            Self::draw_piece(&painter, pos, drag_piece, square_size * 1.1);
+            Self::draw_piece(&painter, pos, drag_piece, square_size * 1.15);
         }
     }
 
@@ -1215,11 +1270,16 @@ impl RustChessMoveApp {
         };
         ui.allocate_ui_with_layout(Vec2::new(row_width, 0.0), layout, |ui| {
             ui.vertical(|ui| {
-                let calculate = egui::Button::new(
-                    egui::RichText::new("♟ Calculate next move").size(17.0).strong(),
-                )
-                .min_size(Vec2::new(calc_width, CALCULATE_BUTTON_HEIGHT));
-                if ui.add_enabled(!self.is_calculating(), calculate).clicked() {
+                // The button is drawn empty and its caption is painted by hand: the "♟"
+                // comes from a fallback font whose line metrics are different from the
+                // text font, which pushed the whole label off-centre inside a normal
+                // button. Icon and text are laid out separately, each centred on the
+                // vertical middle of the button.
+                let calculate = egui::Button::new("")
+                    .min_size(Vec2::new(calc_width, CALCULATE_BUTTON_HEIGHT));
+                let response = ui.add_enabled(!self.is_calculating(), calculate);
+                Self::paint_calculate_caption(ui, &response);
+                if response.clicked() {
                     self.calculate_next_move(ctx);
                 }
 
