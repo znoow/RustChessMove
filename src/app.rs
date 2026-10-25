@@ -170,6 +170,10 @@ const BOARD_SCALE_STEP_PCT: f64 = 5.0;
 /// Size of the "Calculate next move" button: a bit bigger than "Flip Board" / "Reset Board".
 const CALCULATE_BUTTON_WIDTH: f32 = 210.0;
 const CALCULATE_BUTTON_HEIGHT: f32 = 48.0;
+/// How many points the caption of the Calculate button is moved to the left of the exact centre.
+const CALCULATE_CAPTION_SHIFT_LEFT: f32 = 3.0;
+/// Space (points) between the "♟" icon and the "Calculate next move" text.
+const CALCULATE_ICON_GAP: f32 = 3.0;
 /// Below this board width the status box is placed under the Calculate button, not beside it.
 const CALCULATE_ROW_MIN_WIDTH: f32 = 400.0;
 
@@ -713,10 +717,12 @@ impl RustChessMoveApp {
         let painter = ui.painter();
         let icon = painter.layout_no_wrap("♟".to_owned(), font.clone(), color);
         let text = painter.layout_no_wrap("Calculate next move".to_owned(), font, color);
-        let gap = 6.0;
+        let gap = CALCULATE_ICON_GAP;
         let total_w = icon.size().x + gap + text.size().x;
         let center = response.rect.center();
-        let left = center.x - total_w / 2.0;
+        // Nudged a few pixels to the left: the visual weight of the "♟" icon otherwise makes
+        // the caption look shifted to the right.
+        let left = center.x - total_w / 2.0 - CALCULATE_CAPTION_SHIFT_LEFT;
         let icon_pos = egui::pos2(left, center.y - icon.size().y / 2.0);
         let text_pos = egui::pos2(left + icon.size().x + gap, center.y - text.size().y / 2.0);
         painter.galley(icon_pos, icon, color);
@@ -1060,17 +1066,8 @@ impl RustChessMoveApp {
                     painter.rect_filled(sq_rect, 0.0, selected_square_color);
                 }
 
-                if let Some(piece) = self.board.piece_at(sq) {
-                    let galley = &role_galleys[piece.role as usize - 1];
-                    Self::draw_piece_galley(&painter, sq_rect.center(), piece.color, galley);
-                }
-
-                // Legal destination hint, drawn on top of the piece it may capture
-                if legal_dests_for_selected.contains(sq) {
-                    painter.circle_filled(sq_rect.center(), square_size * 0.18, legal_hint_color);
-                }
-
-                // Coordinate annotations on board edges
+                // Coordinate annotations on board edges. They are drawn BEFORE the piece,
+                // so a piece standing on the square covers them.
                 let label_color = if (row + col) % 2 == 0 {
                     dark_square_color
                 } else {
@@ -1101,6 +1098,16 @@ impl RustChessMoveApp {
                         bold_offset,
                     );
                 }
+
+                if let Some(piece) = self.board.piece_at(sq) {
+                    let galley = &role_galleys[piece.role as usize - 1];
+                    Self::draw_piece_galley(&painter, sq_rect.center(), piece.color, galley);
+                }
+
+                // Legal destination hint, drawn on top of the piece it may capture
+                if legal_dests_for_selected.contains(sq) {
+                    painter.circle_filled(sq_rect.center(), square_size * 0.18, legal_hint_color);
+                }
             }
         }
 
@@ -1108,7 +1115,7 @@ impl RustChessMoveApp {
         if let Some((drag_piece, _)) = self.dragged_piece
             && let Some(pos) = self.dragged_pos
         {
-            Self::draw_piece(&painter, pos, drag_piece, square_size * 1.15);
+            Self::draw_piece(&painter, pos, drag_piece, square_size * 1.175);
         }
     }
 
