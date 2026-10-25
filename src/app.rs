@@ -491,6 +491,15 @@ impl RustChessMoveApp {
             .find(|&color| self.position_for(color).is_ok_and(|pos| pos.is_checkmate()))
     }
 
+    /// The side whose king is in check (but not checkmated) on the board, if any. Only a
+    /// side that is to move can stand in check, so each side is tried as the one to move;
+    /// with both kings in check no side qualifies and the position is simply illegal.
+    fn checked_side(&self) -> Option<Color> {
+        Color::ALL
+            .into_iter()
+            .find(|&color| self.position_for(color).is_ok_and(|pos| pos.is_check()))
+    }
+
     /// Trigger calculation in background thread strictly when 'Calculate next move' is clicked
     fn calculate_next_move(&mut self, ctx: &egui::Context) {
         if self.is_calculating() {
@@ -505,6 +514,22 @@ impl RustChessMoveApp {
                 "Checkmate! {:?} delivered mate - the {loser:?} king is checkmated. \
                  Game over, there is no next move to calculate.",
                 !loser
+            );
+            return;
+        }
+
+        // A king in check must be answered by its own side first. If that is not the side
+        // the engine plays, the position is illegal for the engine to move: say why instead
+        // of reporting an illegal position.
+        if let Some(checked) = self.checked_side()
+            && checked != self.engine_color
+        {
+            self.selection_cache = None;
+            self.status_message = format!(
+                "Can not calculate a move for {engine:?}: the {checked:?} king is in check, so \
+                 {checked:?} has to answer the check first. Move a {checked:?} piece yourself, \
+                 or set \"Engine plays as\" to {checked:?} in Options & Controls.",
+                engine = self.engine_color
             );
             return;
         }
@@ -1147,7 +1172,7 @@ impl RustChessMoveApp {
         if let Some((drag_piece, _)) = self.dragged_piece
             && let Some(pos) = self.dragged_pos
         {
-            Self::draw_piece(&painter, pos, drag_piece, square_size * 1.16);
+            Self::draw_piece(&painter, pos, drag_piece, square_size * 1.175);
         }
     }
 
@@ -1733,6 +1758,33 @@ mod tests {
                 assert!(app.status_message.contains(expected), "{}", app.status_message);
             }
         }
+    }
+
+    #[test]
+    fn test_calculate_with_the_opponent_in_check_explains_it() {
+        // 1.e4 f6 2.Qh5+ : Black is in check (not mate) and has to move.
+        let mut app = test_app();
+        for (from, to) in
+            [(Square::E2, Square::E4), (Square::F7, Square::F6), (Square::D1, Square::H5)]
+        {
+            app.click_square(from);
+            app.click_square(to);
+        }
+        assert_eq!(app.checked_side(), Some(Color::Black));
+        assert_eq!(app.checkmated_side(), None);
+
+        // The engine plays White, but Black must answer the check first.
+        app.engine_color = Color::White;
+        app.calculate_next_move(&egui::Context::default());
+        assert!(!app.is_calculating());
+        assert!(app.status_message.starts_with("Can not calculate a move for White"));
+        assert!(app.status_message.contains("Black king is in check"), "{}", app.status_message);
+        assert!(!app.status_message.contains("Illegal position"));
+
+        // The engine plays Black: it is the side in check, so it simply calculates.
+        app.engine_color = Color::Black;
+        app.calculate_next_move(&egui::Context::default());
+        assert!(app.is_calculating(), "{}", app.status_message);
     }
 
     #[test]
