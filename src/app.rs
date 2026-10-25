@@ -164,9 +164,27 @@ const BASE_BOARD_SIZE: f32 = 480.0;
 /// the glyph cache of the piece font small.
 const BOARD_SCALE_STEP_PCT: f64 = 5.0;
 
-/// Width of the fixed "Options & Controls" panel. The panel never depends on the size
-/// of the board, so a control never moves under the mouse while it is being dragged.
-const SIDE_PANEL_WIDTH: f32 = 370.0;
+/// Size of the "Calculate next move" button: a bit bigger than "Flip Board" / "Reset Board".
+const CALCULATE_BUTTON_WIDTH: f32 = 210.0;
+const CALCULATE_BUTTON_HEIGHT: f32 = 48.0;
+/// Below this board width the status box is placed under the Calculate button, not beside it.
+const CALCULATE_ROW_MIN_WIDTH: f32 = 400.0;
+
+/// Width of the "Options & Controls" dialog. It never depends on the size of the board,
+/// so a control never moves under the mouse while it is being dragged.
+const SETTINGS_DIALOG_WIDTH: f32 = 400.0;
+
+/// Editable copy of the options shown in the "Options & Controls" dialog. The real
+/// settings only change when the dialog is closed with "OK"; "Cancel", the X button,
+/// Esc and a click outside the dialog throw the copy away.
+#[derive(Clone, Copy)]
+struct Settings {
+    think_time_secs: u64,
+    auto_move: bool,
+    engine_color: Color,
+    engine_kind: EngineKind,
+    board_scale_pct: u32,
+}
 
 /// The external engine process is shut down after this long without a search, which
 /// gives back the memory of its network and hash table. It restarts on the next search.
@@ -217,6 +235,8 @@ pub struct RustChessMoveApp {
     flipped: bool,
     /// Zoom of the board and of the piece palettes, in percent (100 = `BASE_BOARD_SIZE`).
     board_scale_pct: u32,
+    /// The "Options & Controls" dialog: `Some(edited copy)` while it is open.
+    settings_dialog: Option<Settings>,
 
     // Engine settings
     think_time_secs: u64,
@@ -263,6 +283,7 @@ impl RustChessMoveApp {
             drag_castling: Bitboard::EMPTY,
             flipped: false,
             board_scale_pct: DEFAULT_BOARD_SCALE_PCT,
+            settings_dialog: None,
             think_time_secs: DEFAULT_THINK_TIME_SECS,
             auto_move: true,
             engine_color: Color::Black, // Default: engine plays Black
@@ -1052,108 +1073,195 @@ impl RustChessMoveApp {
         self.status_message = "Board reset to initial position.".to_string();
     }
 
-    /// The "Options & Controls" panel and the status box.
-    fn render_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.group(|ui| {
+    /// The options as they are right now, to start editing them in the dialog.
+    fn current_settings(&self) -> Settings {
+        Settings {
+            think_time_secs: self.think_time_secs,
+            auto_move: self.auto_move,
+            engine_color: self.engine_color,
+            engine_kind: self.engine_kind,
+            board_scale_pct: self.board_scale_pct,
+        }
+    }
+
+    fn apply_settings(&mut self, s: Settings) {
+        self.think_time_secs = s.think_time_secs;
+        self.auto_move = s.auto_move;
+        self.engine_color = s.engine_color;
+        self.engine_kind = s.engine_kind;
+        self.board_scale_pct = s.board_scale_pct.clamp(MIN_BOARD_SCALE_PCT, MAX_BOARD_SCALE_PCT);
+    }
+
+    /// The "Options & Controls" dialog (opened with the gear next to the title).
+    fn render_settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.settings_dialog else {
+            return;
+        };
+        let reckless_available = !self.engines.candidates.is_empty();
+        let (mut ok, mut cancel) = (false, false);
+
+        let modal = egui::Modal::new(egui::Id::unique("settings_dialog")).show(ctx, |ui| {
+            ui.set_width(SETTINGS_DIALOG_WIDTH);
+
+            // Title bar with the X button on the right
+            ui.horizontal(|ui| {
                 ui.heading("Options & Controls");
-                ui.separator();
-
-                // Thinking time slider (1 to 30 seconds)
-                ui.horizontal(|ui| {
-                    ui.label("Thinking time (seconds):");
-                    ui.add(egui::Slider::new(&mut self.think_time_secs, 1..=30));
-                });
-
-                ui.add_space(5.0);
-                ui.checkbox(&mut self.auto_move, "Move automatically");
-
-                ui.add_space(10.0);
-
-                // Engine side selector (Black or White)
-                ui.horizontal(|ui| {
-                    ui.label("Engine plays as:");
-                    ui.radio_value(&mut self.engine_color, Color::Black, "Black");
-                    ui.radio_value(&mut self.engine_color, Color::White, "White");
-                });
-
-                ui.add_space(10.0);
-
-                // Which engine calculates the moves
-                ui.horizontal(|ui| {
-                    ui.label("Engine:");
-                    ui.add_enabled_ui(!self.engines.candidates.is_empty(), |ui| {
-                        ui.radio_value(&mut self.engine_kind, EngineKind::Reckless, "Reckless");
-                    });
-                    ui.radio_value(&mut self.engine_kind, EngineKind::Builtin, "Built-in");
-                });
-                if self.engines.candidates.is_empty() {
-                    ui.label(
-                        egui::RichText::new(
-                            "Reckless not found next to the program: using the built-in engine.",
-                        )
-                        .small(),
-                    );
-                }
-
-                ui.add_space(10.0);
-
-                // Zoom of the board and of the White / Black palettes
-                ui.horizontal(|ui| {
-                    ui.label("Board & palette size:");
-                    ui.add(
-                        egui::Slider::new(
-                            &mut self.board_scale_pct,
-                            MIN_BOARD_SCALE_PCT..=MAX_BOARD_SCALE_PCT,
-                        )
-                        .step_by(BOARD_SCALE_STEP_PCT)
-                        .suffix(" %"),
-                    );
-                    if ui.small_button("Reset").clicked() {
-                        self.board_scale_pct = DEFAULT_BOARD_SCALE_PCT;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("✖").on_hover_text("Close without saving").clicked() {
+                        cancel = true;
                     }
                 });
+            });
+            ui.separator();
 
-                ui.add_space(15.0);
+            // Thinking time slider (1 to 30 seconds)
+            ui.horizontal(|ui| {
+                ui.label("Thinking time (seconds):");
+                ui.add(egui::Slider::new(&mut draft.think_time_secs, 1..=30));
+            });
 
-                if wide_button(ui, !self.is_calculating(), "♟ Calculate next move", 40.0) {
-                    self.calculate_next_move(ctx);
-                }
+            ui.add_space(5.0);
+            ui.checkbox(&mut draft.auto_move, "Move automatically");
 
-                // Stop button: ends the search early and keeps the best move so far
-                if self.is_calculating() && wide_button(ui, true, "Stop", 24.0) {
-                    self.stop_flag.store(true, Ordering::Relaxed);
-                }
+            ui.add_space(10.0);
 
-                ui.add_space(15.0);
-
-                if wide_button(ui, true, "🔄 Flip Board", 32.0) {
-                    self.flipped = !self.flipped;
-                }
-
-                ui.add_space(5.0);
-
-                if wide_button(ui, true, "Reset Board", 32.0) {
-                    self.reset_board();
-                }
+            // Engine side selector (Black or White)
+            ui.horizontal(|ui| {
+                ui.label("Engine plays as:");
+                ui.radio_value(&mut draft.engine_color, Color::Black, "Black");
+                ui.radio_value(&mut draft.engine_color, Color::White, "White");
             });
 
             ui.add_space(10.0);
 
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("Status / Info:").strong());
-                ui.label(&self.status_message);
-                if self.is_calculating() {
-                    ui.spinner();
+            // Which engine calculates the moves
+            ui.horizontal(|ui| {
+                ui.label("Engine:");
+                ui.add_enabled_ui(reckless_available, |ui| {
+                    ui.radio_value(&mut draft.engine_kind, EngineKind::Reckless, "Reckless");
+                });
+                ui.radio_value(&mut draft.engine_kind, EngineKind::Builtin, "Built-in");
+            });
+            if !reckless_available {
+                ui.label(
+                    egui::RichText::new(
+                        "Reckless not found next to the program: using the built-in engine.",
+                    )
+                    .small(),
+                );
+            }
+
+            ui.add_space(10.0);
+
+            // Zoom of the board and of the White / Black palettes
+            ui.horizontal(|ui| {
+                ui.label("Board & palette size:");
+                ui.add(
+                    egui::Slider::new(
+                        &mut draft.board_scale_pct,
+                        MIN_BOARD_SCALE_PCT..=MAX_BOARD_SCALE_PCT,
+                    )
+                    .step_by(BOARD_SCALE_STEP_PCT)
+                    .suffix(" %"),
+                );
+                if ui.small_button("Reset").clicked() {
+                    draft.board_scale_pct = DEFAULT_BOARD_SCALE_PCT;
                 }
             });
+
+            ui.add_space(10.0);
+            ui.separator();
+
+            // OK / Cancel at the bottom right
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let size = Vec2::new(80.0, 28.0);
+                if ui.add(egui::Button::new("Cancel").min_size(size)).clicked() {
+                    cancel = true;
+                }
+                if ui.add(egui::Button::new("OK").min_size(size)).clicked() {
+                    ok = true;
+                }
+            });
+        });
+
+        // Esc and a click outside the dialog also count as "Cancel"
+        if modal.should_close() {
+            cancel = true;
+        }
+        if ok {
+            self.apply_settings(draft);
+            self.settings_dialog = None;
+        } else if cancel {
+            self.settings_dialog = None;
+        } else {
+            self.settings_dialog = Some(draft);
+        }
+    }
+
+    /// Row under the bottom palette: the "Calculate next move" button (with "Stop" while
+    /// searching) and the status box on its right, then the board buttons. Everything is
+    /// at most as wide as the board, so the window can be as narrow as the board itself.
+    /// On a small board the status box goes below the buttons instead of beside them.
+    fn render_action_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let row_width = BASE_BOARD_SIZE * self.board_scale();
+        let spacing = ui.spacing().item_spacing.x;
+        let side_by_side = row_width >= CALCULATE_ROW_MIN_WIDTH;
+        let calc_width = if side_by_side { CALCULATE_BUTTON_WIDTH } else { row_width };
+
+        let layout = if side_by_side {
+            egui::Layout::left_to_right(egui::Align::TOP)
+        } else {
+            egui::Layout::top_down(egui::Align::Min)
+        };
+        ui.allocate_ui_with_layout(Vec2::new(row_width, 0.0), layout, |ui| {
+            ui.vertical(|ui| {
+                let calculate = egui::Button::new(
+                    egui::RichText::new("♟ Calculate next move").size(17.0).strong(),
+                )
+                .min_size(Vec2::new(calc_width, CALCULATE_BUTTON_HEIGHT));
+                if ui.add_enabled(!self.is_calculating(), calculate).clicked() {
+                    self.calculate_next_move(ctx);
+                }
+
+                // Stop button: ends the search early and keeps the best move so far
+                if self.is_calculating() && wide_button(ui, true, "Stop", calc_width, 26.0) {
+                    self.stop_flag.store(true, Ordering::Relaxed);
+                }
+            });
+
+            // The status box fills what is left of the board width and wraps its text.
+            // Inside a left-to-right row labels do not wrap by default, which let a long
+            // message push the box wider than the board: so the content is a vertical
+            // block and the message is told to wrap explicitly.
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(CALCULATE_BUTTON_HEIGHT);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Status / Info:").strong());
+                    ui.add(egui::Label::new(&self.status_message).wrap());
+                    if self.is_calculating() {
+                        ui.spinner();
+                    }
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+        let half = ((row_width - spacing) / 2.0).clamp(80.0, 200.0);
+        ui.horizontal(|ui| {
+            if wide_button(ui, true, "🔄 Flip Board", half, 32.0) {
+                self.flipped = !self.flipped;
+            }
+            if wide_button(ui, true, "♻ Reset Board", half, 32.0) {
+                self.reset_board();
+            }
         });
     }
 }
 
-/// A full-width button; returns true when it was clicked.
-fn wide_button(ui: &mut egui::Ui, enabled: bool, text: &str, height: f32) -> bool {
-    ui.add_enabled(enabled, egui::Button::new(text).min_size(Vec2::new(200.0, height))).clicked()
+/// A button of the given minimum size; returns true when it was clicked.
+fn wide_button(ui: &mut egui::Ui, enabled: bool, text: &str, width: f32, height: f32) -> bool {
+    ui.add_enabled(enabled, egui::Button::new(text).min_size(Vec2::new(width, height))).clicked()
 }
 
 impl Drop for RustChessMoveApp {
@@ -1184,15 +1292,15 @@ impl eframe::App for RustChessMoveApp {
             self.refresh_orientation();
         }
 
-        // The controls live in a panel of fixed width, so they never move while the board
-        // is being zoomed (a slider that moves under the mouse feeds back into itself).
-        egui::Panel::right("controls")
-            .resizable(false)
-            .exact_size(SIDE_PANEL_WIDTH)
-            .show(ui, |ui| self.render_controls(ui, &ctx));
-
         egui::CentralPanel::default_margins().show(ui, |ui| {
-            ui.heading("RustChessMove");
+            // Title with the gear that opens the "Options & Controls" dialog
+            ui.horizontal(|ui| {
+                ui.heading("RustChessMove");
+                let gear = egui::Button::new(egui::RichText::new("⚙").size(20.0));
+                if ui.add(gear).on_hover_text("Options & Controls").clicked() {
+                    self.settings_dialog = Some(self.current_settings());
+                }
+            });
             ui.separator();
 
             // The board can be larger than the window: scroll instead of clipping.
@@ -1204,8 +1312,12 @@ impl eframe::App for RustChessMoveApp {
                 self.render_board(ui);
                 ui.add_space(5.0);
                 self.render_palette(ui, !top_color);
+                ui.add_space(10.0);
+                self.render_action_bar(ui, &ctx);
             });
         });
+
+        self.render_settings_dialog(&ctx);
     }
 }
 
@@ -1316,6 +1428,63 @@ mod tests {
         assert_eq!(app.think_time_secs, 1);
         assert!(app.auto_move);
         assert_eq!(app.board_scale_pct, 100);
+    }
+
+    #[test]
+    fn test_settings_dialog_copy_is_applied_only_by_ok() {
+        let mut app = test_app();
+        let before = app.current_settings();
+        assert!(app.settings_dialog.is_none());
+
+        // Editing the copy (what the dialog does) never touches the real settings.
+        let mut draft = before;
+        draft.think_time_secs = 7;
+        draft.auto_move = !before.auto_move;
+        draft.engine_color = !before.engine_color;
+        draft.board_scale_pct = 10_000;
+        app.settings_dialog = Some(draft);
+        assert_eq!(app.think_time_secs, before.think_time_secs);
+        assert_eq!(app.auto_move, before.auto_move);
+        assert_eq!(app.engine_color, before.engine_color);
+
+        // "OK" applies the copy (the zoom stays inside its range).
+        app.apply_settings(draft);
+        assert_eq!(app.think_time_secs, 7);
+        assert_eq!(app.auto_move, draft.auto_move);
+        assert_eq!(app.engine_color, draft.engine_color);
+        assert_eq!(app.board_scale_pct, MAX_BOARD_SCALE_PCT);
+    }
+
+    /// Width taken by the action bar (buttons + status box) in the very first frame.
+    fn action_bar_width(app: &mut RustChessMoveApp, message: &str) -> f32 {
+        app.status_message = message.to_owned();
+        let ctx = egui::Context::default();
+        let mut width = 0.0;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1200.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                let before = ui.min_rect().width();
+                app.render_action_bar(ui, &ctx);
+                width = ui.min_rect().width() - before.min(0.0);
+            });
+        }
+        width
+    }
+
+    #[test]
+    fn test_status_box_never_gets_wider_than_the_board() {
+        let long = "RustChessMove ready. Move pieces or click 'Calculate next move'. \
+                    Engine suggests e2e4, evaluation +0.35, depth 24, 1.2 million nodes.";
+        for pct in [MIN_BOARD_SCALE_PCT, 75, 100, 125, MAX_BOARD_SCALE_PCT] {
+            let mut app = test_app();
+            app.board_scale_pct = pct;
+            let board = BASE_BOARD_SIZE * app.board_scale();
+            let w = action_bar_width(&mut app, long);
+            assert!(w <= board + 1.0, "zoom {pct} %: bar {w} px wider than board {board} px");
+        }
     }
 
     #[test]
