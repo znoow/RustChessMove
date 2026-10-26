@@ -154,7 +154,7 @@ fn can_place_from_palette(board: &Board, piece: Piece) -> Result<(), String> {
 const DEFAULT_THINK_TIME_SECS: u64 = 1;
 
 /// Distance (points) of the rank / file labels from the edges of their square.
-const COORD_MARGIN: f32 = 4.0;
+const COORD_MARGIN: f32 = 3.0;
 
 /// Zoom of the board and of the palettes (percent of `BASE_BOARD_SIZE`).
 const DEFAULT_BOARD_SCALE_PCT: u32 = 100;
@@ -809,7 +809,7 @@ impl RustChessMoveApp {
         ui.horizontal(|ui| {
             // The caption gets the width of the longer one, so the first tile of both
             // palettes starts at exactly the same horizontal position.
-            let font = FontId::proportional(14.0);
+            let font = FontId::proportional(14.5);
             let text_color = ui.visuals().text_color();
             let white_galley =
                 ui.painter().layout_no_wrap("White Palette: ".to_owned(), font.clone(), text_color);
