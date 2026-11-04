@@ -22,7 +22,7 @@ pub const ENGINE_PATH_ENV: &str = "RUSTCHESSMOVE_RECKLESS";
 /// Bounds of the transposition table given to the engine, in MiB. Reckless touches the
 /// whole table as soon as it is allocated, so the size directly becomes RAM usage.
 const MIN_HASH_MB: usize = 16;
-const MAX_HASH_MB: usize = 128;
+const MAX_HASH_MB: usize = 512;
 /// A search fills roughly this much table per thread and second of thinking.
 const HASH_MB_PER_THREAD_SECOND: usize = 4;
 
@@ -39,13 +39,15 @@ const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 /// Search threads for the external engine: every logical core. The UI is idle while the
 /// engine thinks, and the engine process runs at a lower priority than the UI anyway.
 pub fn default_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
 
 /// Transposition table size (MiB, a power of two) that suits `threads` threads thinking
 /// for `think`: big enough not to lose information, small enough not to waste RAM.
 pub fn hash_for(think: Duration, threads: usize) -> usize {
-    let wanted = think.as_secs().max(1) as usize * threads.max(1) * HASH_MB_PER_THREAD_SECOND;
+    let seconds = usize::try_from(think.as_secs().max(1)).unwrap_or(usize::MAX);
+    let wanted =
+        seconds.saturating_mul(threads.max(1)).saturating_mul(HASH_MB_PER_THREAD_SECOND);
     wanted.next_power_of_two().clamp(MIN_HASH_MB, MAX_HASH_MB)
 }
 
@@ -194,11 +196,11 @@ impl UciEngine {
         let mut name = String::new();
         self.wait_until(STARTUP_TIMEOUT, |line| {
             if let Some(n) = line.strip_prefix("id name ") {
-                name = n.trim().to_string();
+                n.trim().clone_into(&mut name);
             }
             line.trim() == "uciok"
         })?;
-        self.name = if name.is_empty() { "UCI engine".to_string() } else { name };
+        self.name = if name.is_empty() { "UCI engine".to_owned() } else { name };
 
         let threads = self.threads;
         let hash_mb = self.hash_mb;
@@ -258,7 +260,7 @@ impl UciEngine {
 
     /// Reads lines until `done` returns true.
     fn wait_until(
-        &mut self,
+        &self,
         timeout: Duration,
         mut done: impl FnMut(&str) -> bool,
     ) -> Result<(), String> {
@@ -269,10 +271,10 @@ impl UciEngine {
                 Ok(line) if done(&line) => return Ok(()),
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => {
-                    return Err("the engine did not answer in time".to_string());
+                    return Err("the engine did not answer in time".to_owned());
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err("the engine closed the connection".to_string());
+                    return Err("the engine closed the connection".to_owned());
                 }
             }
         }
@@ -317,13 +319,13 @@ impl UciEngine {
                 deadline = Instant::now() + ANSWER_GRACE;
             }
             if Instant::now() > deadline {
-                return Err("the engine did not answer in time".to_string());
+                return Err("the engine did not answer in time".to_owned());
             }
 
             match self.lines.recv_timeout(Duration::from_millis(10)) {
                 Ok(line) => {
                     if let Some(rest) = line.strip_prefix("bestmove") {
-                        break rest.split_whitespace().next().unwrap_or("0000").to_string();
+                        break rest.split_whitespace().next().unwrap_or("0000").to_owned();
                     }
                     let has_pv = if let Some(info) = parse_info(&line) {
                         depth = info.depth.unwrap_or(depth);
@@ -339,7 +341,7 @@ impl UciEngine {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err("the engine closed the connection".to_string());
+                    return Err("the engine closed the connection".to_owned());
                 }
             }
         };
@@ -503,7 +505,8 @@ mod tests {
         let secs = Duration::from_secs;
         assert_eq!(hash_for(secs(1), 1), MIN_HASH_MB);
         assert_eq!(hash_for(secs(1), 8), 32);
-        assert_eq!(hash_for(secs(5), 8), MAX_HASH_MB);
+        assert_eq!(hash_for(secs(5), 8), 256);
+        assert_eq!(hash_for(secs(10), 8), MAX_HASH_MB);
         assert_eq!(hash_for(secs(30), 64), MAX_HASH_MB);
         assert!(hash_for(Duration::ZERO, 0) >= MIN_HASH_MB);
     }
@@ -528,7 +531,7 @@ mod tests {
         assert!(start.legal_moves().contains(&m));
         assert!(result.depth >= 5, "depth {}", result.depth);
         assert!(result.nodes > 0);
-        assert!(!result.pv.is_empty());
+        assert!(!result.pv.is_empty(), "the engine reported no principal variation");
 
         // Same engine process, second position: mate in one.
         let mate = position("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1");

@@ -1,4 +1,4 @@
-//! Chess engine used by RustChessMove.
+//! Chess engine used by `RustChessMove`.
 //!
 //! Features:
 //! * negamax alpha-beta with principal variation search (PVS)
@@ -13,6 +13,15 @@
 //!   bishop pair, pawn structure, passed pawns and rook files
 //! * draw detection: repetition inside the search path, 50-move rule and
 //!   insufficient material
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "search values are small by construction (ply < MAX_PLY, depth <= MAX_DEPTH, \
+move and node counts and scores fit their targets) and the hot paths need plain `as` casts"
+)]
 
 use shakmaty::zobrist::{Zobrist64, ZobristValue};
 use shakmaty::{Board, Chess, Color, EnPassantMode, Move, Position, Role};
@@ -143,7 +152,7 @@ const MG_PIECE_SQ: [[[i32; 64]; 6]; 2] = {
         while ri < 6 {
             let mut sq = 0;
             while sq < 64 {
-                let idx = if ci == 0 { sq ^ 56 } else { sq };
+                let idx = if ci == 0 { sq ^ 0b11_1000 } else { sq };
                 table[ci][ri][sq] = MG_VALUE[ri] + PST[ri][idx];
                 sq += 1;
             }
@@ -162,7 +171,7 @@ const EG_PIECE_SQ: [[[i32; 64]; 6]; 2] = {
         while ri < 6 {
             let mut sq = 0;
             while sq < 64 {
-                let idx = if ci == 0 { sq ^ 56 } else { sq };
+                let idx = if ci == 0 { sq ^ 0b11_1000 } else { sq };
                 let pst_val = if ri == 5 { KING_EG_PST[idx] } else { PST[ri][idx] };
                 table[ci][ri][sq] = EG_VALUE[ri] + pst_val;
                 sq += 1;
@@ -266,8 +275,8 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
         };
         let own_pawns = pawns[ci];
         let enemy_pawns = pawns[1 - ci];
-        let mut side_mg = 0;
-        let mut side_eg = 0;
+        let mut mg_total = 0;
+        let mut eg_total = 0;
 
         // Material + piece-square values come from the tables precomputed above
         for role in Role::ALL {
@@ -279,15 +288,15 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
             let eg_pst = &EG_PIECE_SQ[ci][ri];
             for sq in bb {
                 let s = sq as usize;
-                side_mg += mg_pst[s];
-                side_eg += eg_pst[s];
+                mg_total += mg_pst[s];
+                eg_total += eg_pst[s];
             }
         }
 
         // Bishop pair
         if board.by_piece(Role::Bishop.of(color)).count() >= 2 {
-            side_mg += BISHOP_PAIR_MG;
-            side_eg += BISHOP_PAIR_EG;
+            mg_total += BISHOP_PAIR_MG;
+            eg_total += BISHOP_PAIR_EG;
         }
 
         // Passed pawns
@@ -296,8 +305,8 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
             if PASSED_MASKS[ci][s] & enemy_pawns == 0 {
                 let rank = s / 8;
                 let rel_rank = if ci == 0 { rank } else { 7 - rank };
-                side_mg += PASSED_MG[rel_rank];
-                side_eg += PASSED_EG[rel_rank];
+                mg_total += PASSED_MG[rel_rank];
+                eg_total += PASSED_EG[rel_rank];
             }
         }
 
@@ -307,8 +316,8 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
             if own_pawns & file_mask == 0 {
                 let bonus =
                     if enemy_pawns & file_mask == 0 { ROOK_OPEN_FILE } else { ROOK_SEMI_OPEN_FILE };
-                side_mg += bonus;
-                side_eg += bonus;
+                mg_total += bonus;
+                eg_total += bonus;
             }
         }
 
@@ -320,18 +329,18 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
                     continue;
                 }
                 if on_file > 1 {
-                    side_mg -= DOUBLED_PAWN.0 * (on_file - 1);
-                    side_eg -= DOUBLED_PAWN.1 * (on_file - 1);
+                    mg_total -= DOUBLED_PAWN.0 * (on_file - 1);
+                    eg_total -= DOUBLED_PAWN.1 * (on_file - 1);
                 }
                 if own_pawns & ADJACENT_FILE_MASKS[file] == 0 {
-                    side_mg -= ISOLATED_PAWN.0 * on_file;
-                    side_eg -= ISOLATED_PAWN.1 * on_file;
+                    mg_total -= ISOLATED_PAWN.0 * on_file;
+                    eg_total -= ISOLATED_PAWN.1 * on_file;
                 }
             }
         }
 
-        mg += sign * side_mg;
-        eg += sign * side_eg;
+        mg += sign * mg_total;
+        eg += sign * eg_total;
     }
 
     let phase = phase.min(TOTAL_PHASE);
@@ -373,10 +382,9 @@ fn child_of(pos: &Chess, m: Move) -> Chess {
 
 #[inline]
 fn hash_after(parent: &Chess, parent_hash: u64, m: Move, child: &Chess) -> u64 {
-    match parent.update_zobrist_hash::<Zobrist64>(Zobrist64(parent_hash), m, EP_MODE) {
-        Some(h) => h.0,
-        None => hash_position(child),
-    }
+    parent
+        .update_zobrist_hash::<Zobrist64>(Zobrist64(parent_hash), m, EP_MODE)
+        .map_or_else(|| hash_position(child), |h| h.0)
 }
 
 /// True if the side to move has any pawn on its 7th rank (able to promote in 1 ply).
@@ -426,11 +434,19 @@ impl Tt {
         let slot_size = std::mem::size_of::<TtSlot>();
         let wanted = ((megabytes.max(1) * 1024 * 1024) / slot_size).max(1024);
         let len = if wanted.is_power_of_two() { wanted } else { wanted.next_power_of_two() / 2 };
+        let Ok(layout) = std::alloc::Layout::array::<TtSlot>(len) else {
+            panic!("hash table too large");
+        };
+        #[allow(
+            unsafe_code,
+            clippy::cast_ptr_alignment,
+            reason = "zeroed allocation avoids committing the whole table up front; `layout` is \
+that of `TtSlot`, so the returned pointer is correctly aligned"
+        )]
         // SAFETY: an all-zero `TtSlot` (two zero `AtomicU64`s) is a valid value. The memory comes
         // straight from the zeroing allocator, so the operating system only commits the pages
         // the search actually touches instead of the whole table at start-up.
         let slots = unsafe {
-            let layout = std::alloc::Layout::array::<TtSlot>(len).expect("hash table too large");
             let ptr = std::alloc::alloc_zeroed(layout).cast::<TtSlot>();
             if ptr.is_null() {
                 std::alloc::handle_alloc_error(layout);
@@ -447,6 +463,7 @@ impl Tt {
 
     /// Prefetches the cache line for `hash` into L1 cache.
     #[inline]
+    #[allow(unsafe_code, reason = "cache prefetch hint, see the SAFETY comment below")]
     fn prefetch(&self, hash: u64) {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `hash as usize & self.mask` is always in bounds of `self.slots`,
@@ -470,7 +487,7 @@ impl Tt {
         }
         Some(TtEntry {
             mv: (data & 0xFFFF) as u16,
-            score: ((data >> 16) & 0xFFFF) as u16 as i16 as i32,
+            score: i32::from(((data >> 16) & 0xFFFF) as u16 as i16),
             depth: ((data >> 32) & 0xFF) as i32,
             bound: ((data >> 40) & 0x3) as u8,
         })
@@ -521,7 +538,7 @@ fn pick_best(moves: &mut [Move], scores: &mut [i32], i: usize) {
 }
 
 #[inline]
-fn score_to_tt(score: i32, ply: usize) -> i32 {
+const fn score_to_tt(score: i32, ply: usize) -> i32 {
     if score >= MATE_BOUND {
         score + ply as i32
     } else if score <= -MATE_BOUND {
@@ -532,7 +549,7 @@ fn score_to_tt(score: i32, ply: usize) -> i32 {
 }
 
 #[inline]
-fn score_from_tt(score: i32, ply: usize) -> i32 {
+const fn score_from_tt(score: i32, ply: usize) -> i32 {
     if score >= MATE_BOUND {
         score - ply as i32
     } else if score <= -MATE_BOUND {
@@ -585,7 +602,7 @@ impl SearchResult {
 
     /// Mate distance in moves if the score is a forced mate
     /// (positive: side to move mates, negative: side to move gets mated).
-    pub fn mate_in(&self) -> Option<i32> {
+    pub const fn mate_in(&self) -> Option<i32> {
         if self.score >= MATE_BOUND {
             Some((MATE - self.score + 1) / 2)
         } else if self.score <= -MATE_BOUND {
@@ -640,7 +657,8 @@ impl<'a> Searcher<'a> {
             return true;
         }
         self.nodes += 1;
-        if self.nodes & 2047 == 0 {
+        // Check the clock and stop flags every 2048 nodes.
+        if self.nodes.trailing_zeros() >= 11 {
             let shared = self.shared;
             if shared.stop.load(Ordering::Relaxed)
                 || shared.done.load(Ordering::Relaxed)
@@ -784,6 +802,7 @@ impl<'a> Searcher<'a> {
             count = c;
         }
 
+        #[allow(unsafe_code, reason = "view of the initialized prefix of `scores_buf`")]
         // SAFETY: `scores_buf[0..count]` has been initialized in the branches above.
         let scores =
             unsafe { std::slice::from_raw_parts_mut(scores_buf.as_mut_ptr().cast::<i32>(), count) };
@@ -819,7 +838,11 @@ impl<'a> Searcher<'a> {
         best
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "core alpha-beta routine: splitting it would add call overhead and scatter the search state"
+    )]
     fn search(
         &mut self,
         pos: &Chess,
@@ -940,6 +963,7 @@ impl<'a> Searcher<'a> {
         for i in 0..n {
             scores_buf[i].write(self.score_move(pos, moves[i], tt_move, ply));
         }
+        #[allow(unsafe_code, reason = "view of the initialized prefix of `scores_buf`")]
         // SAFETY: `scores_buf[0..n]` has just been initialized above.
         let scores =
             unsafe { std::slice::from_raw_parts_mut(scores_buf.as_mut_ptr().cast::<i32>(), n) };
@@ -976,9 +1000,8 @@ impl<'a> Searcher<'a> {
             self.path.push(child_hash);
             let new_depth = depth - 1;
 
-            let score;
-            if searched == 0 {
-                score = -self.search(&child, child_hash, new_depth, -beta, -alpha, ply + 1, true);
+            let score = if searched == 0 {
+                -self.search(&child, child_hash, new_depth, -beta, -alpha, ply + 1, true)
             } else {
                 let mut reduction = 0;
                 if depth >= 3 && is_quiet && !in_check && !gives_check && searched >= 3 {
@@ -1012,8 +1035,8 @@ impl<'a> Searcher<'a> {
                 if s > alpha && s < beta {
                     s = -self.search(&child, child_hash, new_depth, -beta, -alpha, ply + 1, true);
                 }
-                score = s;
-            }
+                s
+            };
 
             self.path.pop();
             if self.stopped {
@@ -1086,7 +1109,7 @@ impl<'a> Searcher<'a> {
 
         for depth in 1..=max_depth {
             // Lazy SMP: helper threads skip some depths so they diverge from the main one.
-            if self.thread_id > 0 && depth > 1 && (depth as usize + self.thread_id) % 3 == 0 {
+            if self.thread_id > 0 && depth > 1 && (depth as usize + self.thread_id).is_multiple_of(3) {
                 continue;
             }
 
@@ -1095,8 +1118,8 @@ impl<'a> Searcher<'a> {
             let mut iter_best: Option<(usize, i32)> = None;
             let mut finished = true;
 
-            for idx in 0..root_moves.len() {
-                let m = root_moves[idx].0;
+            for (idx, root_move) in root_moves.iter().enumerate() {
+                let m = root_move.0;
                 let child = child_of(root, m);
                 let child_hash = hash_after(root, root_hash, m, &child);
                 self.shared.tt.prefetch(child_hash);
@@ -1169,7 +1192,7 @@ pub const DEFAULT_TT_MB: usize = 64;
 
 /// Number of search threads to use by default (leaves one core to the UI).
 pub fn default_thread_count() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, 8)
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get).saturating_sub(1).clamp(1, 8)
 }
 
 impl ChessEngine {
@@ -1179,7 +1202,7 @@ impl ChessEngine {
 
     /// Full search. The search ends when the time limit is reached, when
     /// `stop` becomes true, or when the result is certain.
-    pub fn search(&mut self, pos: &Chess, stop: &AtomicBool) -> SearchResult {
+    pub fn search(&self, pos: &Chess, stop: &AtomicBool) -> SearchResult {
         if let Some(result) = SearchResult::trivial(pos) {
             return result;
         }
@@ -1195,6 +1218,10 @@ impl ChessEngine {
         let root_hash = hash_position(pos);
 
         // Thread 0 is the main one: when it finishes, the helpers are told to stop too.
+        #[allow(
+            clippy::expect_used,
+            reason = "failing to spawn or join a search thread is unrecoverable"
+        )]
         let results = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..self.threads)
                 .map(|id| {
@@ -1270,7 +1297,7 @@ fn extract_pv(tt: &Tt, root: &Chess, first: Move, root_hash: u64) -> Vec<Move> {
 
 /// Parses a FEN into a position (shared by the tests of every module).
 #[cfg(test)]
-pub(crate) fn position(fen: &str) -> Chess {
+pub fn position(fen: &str) -> Chess {
     use shakmaty::{CastlingMode, fen::Fen};
     fen.parse::<Fen>().unwrap().into_position(CastlingMode::Standard).unwrap()
 }
@@ -1281,7 +1308,7 @@ mod tests {
     use shakmaty::uci::UciMove;
 
     impl ChessEngine {
-        fn search_best_move(&mut self, pos: &Chess) -> Option<Move> {
+        fn search_best_move(&self, pos: &Chess) -> Option<Move> {
             self.search(pos, &AtomicBool::new(false)).best_move
         }
     }
@@ -1297,7 +1324,7 @@ mod tests {
     #[test]
     fn test_engine_finds_move() {
         let chess = Chess::default();
-        let mut engine = engine_ms(1000);
+        let engine = engine_ms(1000);
         let best_move = engine.search_best_move(&chess);
         assert!(best_move.is_some());
     }
@@ -1306,7 +1333,7 @@ mod tests {
     fn test_no_move_when_checkmated_or_stalemated() {
         let mated = position("R5k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1");
         let stalemate = position("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1");
-        let mut engine = engine_ms(100);
+        let engine = engine_ms(100);
         assert!(engine.search_best_move(&mated).is_none());
         assert!(engine.search_best_move(&stalemate).is_none());
     }
@@ -1354,7 +1381,7 @@ mod tests {
             if moves.is_empty() {
                 break;
             }
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
             let m = moves[(seed >> 33) as usize % moves.len()];
             let mut child = pos.clone();
             child.play_unchecked(m);
@@ -1391,7 +1418,7 @@ mod tests {
     #[test]
     fn test_finds_mate_in_one() {
         let pos = position("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1");
-        let mut engine = engine_ms(1000);
+        let engine = engine_ms(1000);
         let result = engine.search(&pos, &AtomicBool::new(false));
         assert_eq!(uci(result.best_move.unwrap()), "a1a8");
         assert_eq!(result.mate_in(), Some(1));
@@ -1401,7 +1428,7 @@ mod tests {
     fn test_finds_mate_in_two() {
         // Verified with an independent brute-force solver: forced mate in 2.
         let pos = position("2k4K/8/8/8/8/8/Q2R4/8 w - - 0 1");
-        let mut engine = engine_ms(3000);
+        let engine = engine_ms(3000);
         let result = engine.search(&pos, &AtomicBool::new(false));
         assert_eq!(result.mate_in(), Some(2), "unexpected result: {result:?}");
     }
@@ -1409,7 +1436,7 @@ mod tests {
     #[test]
     fn test_captures_hanging_queen() {
         let pos = position("rnb1kbnr/pppp1ppp/8/4p3/4P2q/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 1");
-        let mut engine = engine_ms(500);
+        let engine = engine_ms(500);
         let best = engine.search_best_move(&pos).unwrap();
         assert_eq!(uci(best), "f3h4");
     }
@@ -1418,7 +1445,7 @@ mod tests {
     fn test_saves_attacked_queen() {
         // The black queen on d4 is attacked by the e3 pawn.
         let pos = position("rnb1kbnr/pppppppp/8/8/3q4/4P3/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
-        let mut engine = engine_ms(500);
+        let engine = engine_ms(500);
         let best = engine.search_best_move(&pos).unwrap();
         assert_eq!(uci(best).get(0..2), Some("d4"));
     }
@@ -1451,7 +1478,7 @@ mod tests {
     #[test]
     fn test_stop_flag_interrupts_search() {
         let pos = Chess::default();
-        let mut engine =
+        let engine =
             ChessEngine::with_options(Duration::from_secs(60), Arc::new(Tt::new(16)), 2);
         let stop = AtomicBool::new(true);
         let start = Instant::now();

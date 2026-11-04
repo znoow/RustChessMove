@@ -11,8 +11,11 @@ use app::RustChessMoveApp;
 /// Shows an error to the user. Because the release build has no console, a
 /// native message box is the only way to make startup failures and crashes visible.
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "FFI call to the Win32 MessageBoxW, see the SAFETY comment below")]
 fn report_error(message: &str) {
     use std::ffi::c_void;
+
+    const MB_ICONERROR: u32 = 0x10;
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -25,7 +28,6 @@ fn report_error(message: &str) {
 
     let text = wide(message);
     let caption = wide("RustChessMove");
-    const MB_ICONERROR: u32 = 0x10;
     // SAFETY: both pointers refer to valid NUL-terminated UTF-16 strings that
     // stay alive for the whole duration of the call; a null owner window is allowed.
     unsafe {
