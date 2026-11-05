@@ -46,31 +46,14 @@ pub fn default_threads() -> usize {
 /// for `think`: big enough not to lose information, small enough not to waste RAM.
 pub fn hash_for(think: Duration, threads: usize) -> usize {
     let seconds = usize::try_from(think.as_secs().max(1)).unwrap_or(usize::MAX);
-    let wanted = seconds.saturating_mul(threads.max(1)).saturating_mul(HASH_MB_PER_THREAD_SECOND);
+    let wanted =
+        seconds.saturating_mul(threads.max(1)).saturating_mul(HASH_MB_PER_THREAD_SECOND);
     wanted.next_power_of_two().clamp(MIN_HASH_MB, MAX_HASH_MB)
 }
 
-/// Executable filenames that this CPU can run, fastest build first (`generic` always works).
-#[cfg_attr(
-    not(target_arch = "x86_64"),
-    allow(clippy::missing_const_for_fn, reason = "uses runtime CPU feature detection on x86_64")
-)]
-fn candidate_names() -> &'static [&'static str] {
-    #[cfg(windows)]
-    const NAMES: [&str; 4] = [
-        "reckless-windows-avx512.exe",
-        "reckless-windows-avx2.exe",
-        "reckless-windows-generic.exe",
-        "reckless.exe",
-    ];
-    #[cfg(not(windows))]
-    const NAMES: [&str; 4] = [
-        "reckless-linux-avx512",
-        "reckless-linux-avx2",
-        "reckless-linux-generic",
-        "reckless",
-    ];
-
+/// Build flavours of Reckless that this CPU can run, fastest first (`generic` always works).
+fn cpu_tiers() -> Vec<&'static str> {
+    let mut tiers = Vec::with_capacity(3);
     #[cfg(target_arch = "x86_64")]
     {
         macro_rules! has {
@@ -94,13 +77,14 @@ fn candidate_names() -> &'static [&'static str] {
                 "gfni"
             )
         {
-            return &NAMES;
+            tiers.push("avx512");
         }
         if avx2 {
-            return &NAMES[1..];
+            tiers.push("avx2");
         }
     }
-    &NAMES[2..]
+    tiers.push("generic");
+    tiers
 }
 
 /// Folder of the program (`None` if unknown).
@@ -119,11 +103,18 @@ pub fn find_reckless_candidates() -> Vec<PathBuf> {
         found.push(path);
     }
 
-    let names = candidate_names();
+    let (platform, ext) = if cfg!(windows) { ("windows", ".exe") } else { ("linux", "") };
+    let tiers = cpu_tiers();
+    let mut names = Vec::with_capacity(tiers.len() + 1);
+    for tier in tiers {
+        names.push(format!("reckless-{platform}-{tier}{ext}"));
+    }
+    names.push(format!("reckless{ext}"));
+
     if let Some(dir) = program_dir() {
         let engines_dir = dir.join("engines");
         for folder in [&dir, &engines_dir] {
-            for &name in names {
+            for name in &names {
                 let candidate = folder.join(name);
                 if candidate.is_file() && !found.contains(&candidate) {
                     found.push(candidate);
@@ -322,12 +313,11 @@ impl UciEngine {
         let mut depth = 0;
         let mut score = 0;
         let mut nodes = 0;
-        // Keep the last `info` line that contained a PV and the byte offset of its PV slice
-        // rather than allocating a new Vec on every intermediate depth.
+        // Keep the last `info` line that contained a PV by moving the owned String
+        // rather than allocating a new Vec<String> on every intermediate depth.
         let mut last_pv_line = String::new();
-        let mut last_pv_offset = 0;
 
-        let best_line = loop {
+        let best = loop {
             if !stop_sent && stop.load(Ordering::Relaxed) {
                 self.send("stop")?;
                 stop_sent = true;
@@ -341,17 +331,19 @@ impl UciEngine {
             let wait = (deadline - now).min(Duration::from_millis(10));
             match self.lines.recv_timeout(wait) {
                 Ok(line) => {
-                    if line.starts_with("bestmove") {
-                        break line;
+                    if let Some(rest) = line.strip_prefix("bestmove") {
+                        break rest.split_whitespace().next().unwrap_or("0000").to_owned();
                     }
-                    if let Some(info) = parse_info(&line) {
+                    let has_pv = if let Some(info) = parse_info(&line) {
                         depth = info.depth.unwrap_or(depth);
                         nodes = info.nodes.unwrap_or(nodes);
                         score = info.score.unwrap_or(score);
-                        if !info.pv.is_empty() {
-                            last_pv_offset = info.pv.as_ptr().addr() - line.as_ptr().addr();
-                            last_pv_line = line;
-                        }
+                        !info.pv.is_empty()
+                    } else {
+                        false
+                    };
+                    if has_pv {
+                        last_pv_line = line;
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -360,12 +352,8 @@ impl UciEngine {
                 }
             }
         };
-        self.last_used = Instant::now();
 
-        let best = best_line
-            .strip_prefix("bestmove")
-            .and_then(|rest| rest.split_whitespace().next())
-            .unwrap_or("0000");
+        self.last_used = Instant::now();
 
         let best_move = if best == "0000" || best == "(none)" {
             None
@@ -381,9 +369,9 @@ impl UciEngine {
 
         // Follow the principal variation from the final PV line as far as it stays legal.
         let mut pv = Vec::new();
-        if !last_pv_line.is_empty() {
+        if let Some(info) = parse_info(&last_pv_line) {
             let mut line_pos = pos.clone();
-            for text in last_pv_line[last_pv_offset..].split_whitespace() {
+            for text in info.pv {
                 let Ok(uci) = text.parse::<UciMove>() else { break };
                 let Ok(m) = uci.to_move(&line_pos) else { break };
                 line_pos.play_unchecked(m);
@@ -412,8 +400,7 @@ struct InfoLine<'a> {
     /// Centipawns, or a mate score in the same encoding the built-in engine uses.
     score: Option<i32>,
     nodes: Option<u64>,
-    /// Unallocated slice of the input line containing the space-separated PV moves.
-    pv: &'a str,
+    pv: Vec<&'a str>,
 }
 
 /// Parses an `info ...` line. Returns `None` for free-text `info string` lines and
@@ -426,6 +413,7 @@ fn parse_info(line: &str) -> Option<InfoLine<'_>> {
 
     let mut info = InfoLine::default();
     let mut is_bound = false;
+
     while let Some(token) = tokens.next() {
         match token {
             "depth" => info.depth = tokens.next().and_then(|v| v.parse().ok()),
@@ -443,13 +431,7 @@ fn parse_info(line: &str) -> Option<InfoLine<'_>> {
                 _ => {}
             },
             "lowerbound" | "upperbound" => is_bound = true,
-            "pv" => {
-                if let Some(first) = tokens.next() {
-                    let start = first.as_ptr().addr() - line.as_ptr().addr();
-                    info.pv = line[start..].trim_end();
-                }
-                break;
-            }
+            "pv" => info.pv = tokens.by_ref().collect(),
             _ => {}
         }
     }
@@ -469,6 +451,13 @@ fn mate_to_score(moves: i32) -> i32 {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "tests are expected to panic on failure"
+)]
 mod tests {
     use super::*;
     use crate::engine::position;
@@ -490,7 +479,7 @@ mod tests {
         assert_eq!(info.depth, Some(20));
         assert_eq!(info.score, Some(37));
         assert_eq!(info.nodes, Some(649_215));
-        assert_eq!(info.pv.split_whitespace().collect::<Vec<_>>(), ["e2e4", "c7c5", "g1f3"]);
+        assert_eq!(info.pv, ["e2e4", "c7c5", "g1f3"]);
     }
 
     #[test]

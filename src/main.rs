@@ -20,19 +20,19 @@ fn report_error(args: Arguments<'_>) {
     const MB_ICONERROR: u32 = 0x10;
     /// Null-terminated UTF-16 encoding of `"RustChessMove"`, precomputed at compile time.
     const CAPTION: [u16; 14] = [
-        u16::from(b'R'),
-        u16::from(b'u'),
-        u16::from(b's'),
-        u16::from(b't'),
-        u16::from(b'C'),
-        u16::from(b'h'),
-        u16::from(b'e'),
-        u16::from(b's'),
-        u16::from(b's'),
-        u16::from(b'M'),
-        u16::from(b'o'),
-        u16::from(b'v'),
-        u16::from(b'e'),
+        b'R' as u16,
+        b'u' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'C' as u16,
+        b'h' as u16,
+        b'e' as u16,
+        b's' as u16,
+        b's' as u16,
+        b'M' as u16,
+        b'o' as u16,
+        b'v' as u16,
+        b'e' as u16,
         0,
     ];
 

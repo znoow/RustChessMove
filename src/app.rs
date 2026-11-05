@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::engine::{ChessEngine, DEFAULT_TT_MB, SearchResult, Tt, default_thread_count};
@@ -48,18 +48,13 @@ struct Engines {
     candidates: Vec<PathBuf>,
     /// The Reckless process, kept alive between searches (`None`: not started or released).
     reckless: Mutex<Option<UciEngine>>,
-    /// Lazily initialized transposition table of the built-in engine.
-    tt: OnceLock<Arc<Tt>>,
-    tt_mb: usize,
+    /// Transposition table of the built-in engine.
+    tt: Arc<Tt>,
 }
 
 impl Engines {
-    const fn new(candidates: Vec<PathBuf>, tt_mb: usize) -> Self {
-        Self { candidates, reckless: Mutex::new(None), tt: OnceLock::new(), tt_mb }
-    }
-
-    fn tt(&self) -> &Arc<Tt> {
-        self.tt.get_or_init(|| Arc::new(Tt::new(self.tt_mb)))
+    fn new(candidates: Vec<PathBuf>, tt_mb: usize) -> Self {
+        Self { candidates, reckless: Mutex::new(None), tt: Arc::new(Tt::new(tt_mb)) }
     }
 
     /// Runs one search with the selected engine and returns the result, the name of the
@@ -80,7 +75,7 @@ impl Engines {
                 Err(err) => failure = Some(err),
             }
         }
-        let result = ChessEngine::with_options(think, Arc::clone(self.tt()), default_thread_count())
+        let result = ChessEngine::with_options(think, Arc::clone(&self.tt), default_thread_count())
             .search(pos, stop);
         let note =
             failure.map(|f| format!("Reckless was not available ({f}); used the built-in engine."));
@@ -540,56 +535,45 @@ impl RustChessMoveApp {
             return;
         }
 
-        // Fast path: when `engine_color` has a valid non-checkmated position, neither side is
-        // checkmated and the opponent is guaranteed not to be in check.
-        let chess_pos = match self.position_for(self.engine_color) {
-            Ok(pos) if !pos.is_checkmate() => pos,
-            _ => {
-                // A checkmate is the end of the game: there is no move to calculate, and with the
-                // mated side's king in check the position would otherwise be reported as illegal.
-                if let Some(loser) = self.checkmated_side() {
-                    self.selection_cache = None;
-                    self.status_message = format!(
-                        "Checkmate! {:?} delivered mate - the {loser:?} king is checkmated. \
-                         Game over, there is no next move to calculate.",
-                        !loser
-                    );
-                    return;
-                }
+        // A checkmate is the end of the game: there is no move to calculate, and with the
+        // mated side's king in check the position would otherwise be reported as illegal.
+        if let Some(loser) = self.checkmated_side() {
+            self.selection_cache = None;
+            self.status_message = format!(
+                "Checkmate! {:?} delivered mate - the {loser:?} king is checkmated. \
+                 Game over, there is no next move to calculate.",
+                !loser
+            );
+            return;
+        }
 
-                // A king in check must be answered by its own side first. If that is not the side
-                // the engine plays, the position is illegal for the engine to move: say why instead
-                // of reporting an illegal position.
-                if let Some(checked) = self.checked_side()
-                    && checked != self.engine_color
-                {
-                    self.selection_cache = None;
-                    self.status_message = format!(
-                        "Can not calculate a move for {engine:?}: the {checked:?} king is in check, so \
-                         {checked:?} has to answer the check first. Move a {checked:?} piece yourself, \
-                         or set \"Engine plays as\" to {checked:?} in Options & Controls.",
-                        engine = self.engine_color
-                    );
-                    return;
-                }
+        // A king in check must be answered by its own side first. If that is not the side
+        // the engine plays, the position is illegal for the engine to move: say why instead
+        // of reporting an illegal position.
+        if let Some(checked) = self.checked_side()
+            && checked != self.engine_color
+        {
+            self.selection_cache = None;
+            self.status_message = format!(
+                "Can not calculate a move for {engine:?}: the {checked:?} king is in check, so \
+                 {checked:?} has to answer the check first. Move a {checked:?} piece yourself, \
+                 or set \"Engine plays as\" to {checked:?} in Options & Controls.",
+                engine = self.engine_color
+            );
+            return;
+        }
 
-                self.turn = self.engine_color;
-                self.selection_cache = None;
-                match self.current_chess_position() {
-                    Ok(pos) => pos,
-                    Err(err) => {
-                        self.status_message = format!("Error: {err}");
-                        return;
-                    }
-                }
+        // Set turn strictly to engine_color for calculation
+        self.turn = self.engine_color;
+        self.selection_cache = None;
+
+        let chess_pos = match self.current_chess_position() {
+            Ok(pos) => pos,
+            Err(err) => {
+                self.status_message = format!("Error: {err}");
+                return;
             }
         };
-
-        if self.turn != self.engine_color {
-            self.turn = self.engine_color;
-            self.ep_square = None;
-        }
-        self.selection_cache = None;
 
         self.search_id += 1;
         self.stop_flag = Arc::new(AtomicBool::new(false));
@@ -718,15 +702,14 @@ impl RustChessMoveApp {
             return;
         };
 
-        let mut next_pos = res.position.clone();
-        let san = SanPlus::from_move_and_play_unchecked(&mut next_pos, m);
+        let san = SanPlus::from_move(res.position.clone(), m);
         let stats = format!("{}, {}", res.engine_name, Self::describe_result(&res.result));
         let line = Self::format_pv(&res.position, &res.result.pv);
         let note = res.note.as_deref().map(|n| format!("\n{n}")).unwrap_or_default();
 
         // Either play the move on the board or only suggest it; in both cases highlight it.
         if self.auto_move {
-            self.commit_played_move(m, &next_pos);
+            self.apply_move(m);
         }
         self.last_move = Some((m.from().unwrap_or(Square::A1), m.to()));
         self.status_message = if self.auto_move {
@@ -1079,11 +1062,10 @@ impl RustChessMoveApp {
         };
 
         self.ensure_selection_cache();
-        let (found_move, has_any_legal) =
-            self.selection_cache.as_ref().map_or((None, false), |(_, moves, _)| {
-                (Self::find_legal_move(moves, sel_sq, clicked_sq), !moves.is_empty())
-            });
-
+        let found_move = self
+            .selection_cache
+            .as_ref()
+            .and_then(|(_, moves, _)| Self::find_legal_move(moves, sel_sq, clicked_sq));
         if let Some(m) = found_move {
             self.apply_move_for(m, selected.color);
         } else if self.board.piece_at(clicked_sq).is_some() {
@@ -1091,14 +1073,15 @@ impl RustChessMoveApp {
             self.selected_square = Some(clicked_sq);
             self.selection_cache = None;
             self.ensure_selection_cache();
-        } else if !has_any_legal && let Err(err) = self.position_for(selected.color) {
-            self.status_message = format!("Illegal move: {err}");
         } else {
-            self.status_message = format!(
-                "Illegal move: {:?} {:?} can not go from {sel_sq:?} to {clicked_sq:?}. \
-                 Click a square with a green dot, or press and drag the piece to move it freely.",
-                selected.color, selected.role
-            );
+            self.status_message = match self.position_for(selected.color) {
+                Err(err) => format!("Illegal move: {err}"),
+                Ok(_) => format!(
+                    "Illegal move: {:?} {:?} can not go from {sel_sq:?} to {clicked_sq:?}. \
+                     Click a square with a green dot, or press and drag the piece to move it freely.",
+                    selected.color, selected.role
+                ),
+            };
         }
     }
 
@@ -1222,8 +1205,9 @@ impl RustChessMoveApp {
                     );
                 }
 
-                if let Some(piece) = self.board.piece_at(sq) {
-                    let galley = &role_galleys[piece.role as usize - 1];
+                if let Some(piece) = self.board.piece_at(sq)
+                    && let Some(galley) = role_galleys.get(piece.role as usize - 1)
+                {
                     Self::draw_piece_galley(&painter, sq_rect.center(), piece.color, galley);
                 }
 
@@ -1520,6 +1504,13 @@ impl eframe::App for RustChessMoveApp {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "tests are expected to panic on failure"
+)]
 mod tests {
     use super::*;
 

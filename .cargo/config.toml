@@ -7,11 +7,11 @@ lint = "clippy --all-targets -- -D warnings"
 linker = "rust-lld.exe"
 rustflags = [
     "-C", "target-cpu=x86-64-v3",
-    "-C", "inline-threshold=500",
+    "-Cllvm-args=--inline-threshold=500",
 ]
 
 [target.'cfg(all(target_arch = "x86_64", not(all(target_os = "windows", target_env = "msvc"))))']
 rustflags = [
     "-C", "target-cpu=x86-64-v3",
-    "-C", "inline-threshold=500",
+    "-Cllvm-args=--inline-threshold=500",
 ]

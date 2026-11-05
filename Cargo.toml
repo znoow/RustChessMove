@@ -44,7 +44,7 @@ unsafe_code = "warn"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
-perf = { level = "deny", priority = 0 }
+perf = { level = "deny", priority = -1 }
 allow_attributes_without_reason = "warn"
 box_collection = "warn"
 clone_on_ref_ptr = "warn"
@@ -62,6 +62,6 @@ todo = "warn"
 trivially_copy_pass_by_ref = "warn"
 undocumented_unsafe_blocks = "warn"
 unimplemented = "warn"
-unnecessary_box_returns = "warn"
 unreachable = "warn"
+unnecessary_box_returns = "warn"
 unwrap_used = "warn"

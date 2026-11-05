@@ -22,6 +22,14 @@
     reason = "search values are small by construction (ply < MAX_PLY, depth <= MAX_DEPTH, \
               move and node counts and scores fit their targets) and the hot paths need plain `as` casts"
 )]
+#![allow(
+    clippy::indexing_slicing,
+    reason = "the hot paths index fixed-size tables and buffers with values that are in range by \
+              construction: squares (< 64), roles (< 6), colors (< 2), ranks (< 8), ply (< MAX_PLY, \
+              checked before every descent), `hash & mask` for the power-of-two transposition table, \
+              and move-list indices produced by iterating the list itself; bounds-checked \
+              `get()` calls would only add branches to the innermost loops"
+)]
 
 use shakmaty::zobrist::{Zobrist64, ZobristValue};
 use shakmaty::{Board, Chess, Color, EnPassantMode, Move, Position, Role};
@@ -220,32 +228,6 @@ const FILE_MASKS: [u64; 8] = {
     masks
 };
 
-const ADJACENT_FILE_MASKS: [u64; 8] = {
-    let mut masks = [0u64; 8];
-    let mut f = 0;
-    while f < 8 {
-        masks[f] =
-            (if f > 0 { file_mask(f - 1) } else { 0 }) | (if f < 7 { file_mask(f + 1) } else { 0 });
-        f += 1;
-    }
-    masks
-};
-
-/// `PASSED_MASKS[color][square]`: squares in front of a pawn (own file and the
-/// two adjacent files) that must not contain an enemy pawn for it to be passed.
-const PASSED_MASKS: [[u64; 64]; 2] = {
-    let mut masks = [[0u64; 64]; 2];
-    let mut sq = 0;
-    while sq < 64 {
-        let span = FILE_MASKS[sq % 8] | ADJACENT_FILE_MASKS[sq % 8];
-        let rank = sq / 8;
-        masks[0][sq] = if rank < 7 { span & (!0u64 << (8 * (rank + 1))) } else { 0 };
-        masks[1][sq] = span & ((1u64 << (8 * rank)) - 1);
-        sq += 1;
-    }
-    masks
-};
-
 /// Late Move Reductions lookup table, initialized once and shared across all searches.
 static LMR_TABLE: LazyLock<[[i32; 64]; 64]> = LazyLock::new(|| {
     let mut lmr = [[0i32; 64]; 64];
@@ -256,6 +238,36 @@ static LMR_TABLE: LazyLock<[[i32; 64]; 64]> = LazyLock::new(|| {
     }
     lmr
 });
+
+/// Fills every square above each set bit (and the bit itself) towards rank 8.
+#[inline]
+const fn north_fill(mut b: u64) -> u64 {
+    b |= b << 8;
+    b |= b << 16;
+    b |= b << 32;
+    b
+}
+
+/// Fills every square below each set bit (and the bit itself) towards rank 1.
+#[inline]
+const fn south_fill(mut b: u64) -> u64 {
+    b |= b >> 8;
+    b |= b >> 16;
+    b |= b >> 32;
+    b
+}
+
+/// Shifts every set bit one file towards the h-file (no wrap-around).
+#[inline]
+const fn shift_east(b: u64) -> u64 {
+    (b << 1) & !FILE_MASKS[0]
+}
+
+/// Shifts every set bit one file towards the a-file (no wrap-around).
+#[inline]
+const fn shift_west(b: u64) -> u64 {
+    (b >> 1) & !FILE_MASKS[7]
+}
 
 #[inline]
 const fn role_index(role: Role) -> usize {
@@ -273,6 +285,10 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
     let mut phase = 0;
 
     let pawns = Color::ALL.map(|color| u64::from(board.by_piece(Role::Pawn.of(color))));
+    // `north[c]`: every square on or above a pawn of color c; `files[c]`: every square on a
+    // file that holds a pawn of color c.
+    let north = pawns.map(north_fill);
+    let files = [north[0] | south_fill(pawns[0]), north[1] | south_fill(pawns[1])];
 
     for color in Color::ALL {
         let (sign, ci) = match color {
@@ -281,32 +297,40 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
         };
         let own_pawns = pawns[ci];
         let enemy_pawns = pawns[1 - ci];
+        let own = board.by_color(color);
         let mut color_score = 0;
 
-        // Pawns: material + PST, passed, doubled and isolated evaluated in a single pass
+        // Pawns: material + PST per pawn; passed, doubled and isolated pawns are found with
+        // whole-bitboard fills, so only the (few) passed pawns need a per-pawn bonus lookup.
         let pawn_pst = &PIECE_SQ[ci][role_index(Role::Pawn)];
-        for sq in board.by_piece(Role::Pawn.of(color)) {
-            let s = sq as usize;
-            let file = s & 7;
-            color_score += pawn_pst[s];
+        for sq in board.pawns() & own {
+            color_score += pawn_pst[sq as usize];
+        }
+        if own_pawns != 0 {
+            let neighbour_files = shift_east(files[ci]) | shift_west(files[ci]);
+            let doubled = (own_pawns & (north[ci] << 8)).count_ones() as i32;
+            let isolated = (own_pawns & !neighbour_files).count_ones() as i32;
+            color_score -= DOUBLED_PAWN * doubled + ISOLATED_PAWN * isolated;
 
-            if PASSED_MASKS[ci][s] & enemy_pawns == 0 {
+            // A pawn is passed when no enemy pawn stands ahead of it on its own or an
+            // adjacent file; `ahead` is every square strictly behind an enemy pawn.
+            let ahead =
+                if ci == 0 { south_fill(enemy_pawns >> 8) } else { north_fill(enemy_pawns << 8) };
+            let blocked = ahead | shift_east(ahead) | shift_west(ahead);
+            let mut passed = own_pawns & !blocked;
+            while passed != 0 {
+                let s = passed.trailing_zeros() as usize;
+                passed &= passed - 1;
                 let rank = s >> 3;
                 let rel_rank = if ci == 0 { rank } else { 7 - rank };
                 color_score += PASSED_BONUS[rel_rank];
-            }
-            if own_pawns & FILE_MASKS[file] & ((1u64 << s) - 1) != 0 {
-                color_score -= DOUBLED_PAWN;
-            }
-            if own_pawns & ADJACENT_FILE_MASKS[file] == 0 {
-                color_score -= ISOLATED_PAWN;
             }
         }
 
         // Non-pawn pieces
         for role in [Role::Knight, Role::Bishop, Role::Rook, Role::Queen, Role::King] {
             let ri = role_index(role);
-            let bb = board.by_piece(role.of(color));
+            let bb = board.by_role(role) & own;
             let count = bb.count() as i32;
             phase += PHASE_WEIGHT[ri] * count;
 
@@ -318,15 +342,13 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
             if role == Role::Bishop && count >= 2 {
                 color_score += BISHOP_PAIR;
             } else if role == Role::Rook {
-                for sq in bb {
-                    let file_mask = FILE_MASKS[sq as usize & 7];
-                    if own_pawns & file_mask == 0 {
-                        color_score += if enemy_pawns & file_mask == 0 {
-                            ROOK_OPEN_FILE
-                        } else {
-                            ROOK_SEMI_OPEN_FILE
-                        };
-                    }
+                // Rooks on a file without own pawns are on a semi-open or open file; those
+                // that also face no enemy pawn get the (larger) open-file bonus instead.
+                let semi_or_open = u64::from(bb) & !files[ci];
+                if semi_or_open != 0 {
+                    let open = semi_or_open & !files[1 - ci];
+                    color_score += ROOK_SEMI_OPEN_FILE * semi_or_open.count_ones() as i32
+                        + (ROOK_OPEN_FILE - ROOK_SEMI_OPEN_FILE) * open.count_ones() as i32;
                 }
             }
         }
@@ -423,6 +445,12 @@ pub struct Tt {
 
 impl Tt {
     /// Creates a table of roughly `megabytes` MiB (rounded down to a power of two).
+    #[allow(
+        clippy::panic,
+        reason = "`Layout::array` only fails for sizes beyond `isize::MAX`, which the clamped hash \
+                  size can never reach; like the standard collections, there is no way to continue \
+                  without the table"
+    )]
     pub fn new(megabytes: usize) -> Self {
         let slot_size = std::mem::size_of::<TtSlot>();
         let wanted = ((megabytes.max(1) * 1024 * 1024) / slot_size).max(1024);
@@ -636,8 +664,8 @@ struct Searcher<'a> {
     nodes: u64,
     stopped: bool,
     killers: [[u16; 2]; MAX_PLY],
-    /// `history[color][from][to]`, kept on the thread stack to avoid heap allocation.
-    history: [i32; 2 * 64 * 64],
+    /// history[color][from][to]
+    history: Vec<i32>,
     /// Zobrist hashes of the positions on the current search path.
     path: Vec<u64>,
     lmr: &'static [[i32; 64]; 64],
@@ -651,7 +679,7 @@ impl<'a> Searcher<'a> {
             nodes: 0,
             stopped: false,
             killers: [[0; 2]; MAX_PLY],
-            history: [0; 2 * 64 * 64],
+            history: vec![0; 2 * 64 * 64],
             path: Vec::with_capacity(MAX_PLY + 8),
             lmr: &LMR_TABLE,
         }
@@ -962,16 +990,23 @@ impl<'a> Searcher<'a> {
             depth -= 1;
         }
 
-        // Order moves without zero-initializing the unused tail of the 256-element buffer
+        // The TT move is tried first without scoring anything: most nodes that fail high do
+        // so on that move, so the other moves are only scored (lazily, in the loop below) when
+        // it did not already end the node. Swapping it to the front is exactly the first
+        // selection-sort step the full scoring pass used to perform.
         let n = moves.len();
+        let tt_index = if tt_move == 0 {
+            None
+        } else {
+            moves.iter().position(|&m| encode_move(m) == tt_move)
+        };
+        let base = tt_index.map_or(0, |ti| {
+            moves.swap(0, ti);
+            1
+        });
+        // Scores are written without zero-initializing the unused tail of the 256-element buffer
         let mut scores_buf = [MaybeUninit::<i32>::uninit(); 256];
-        for i in 0..n {
-            scores_buf[i].write(self.score_move(pos, moves[i], tt_move, ply));
-        }
-        #[allow(unsafe_code, reason = "view of the initialized prefix of `scores_buf`")]
-        // SAFETY: `scores_buf[0..n]` has just been initialized above.
-        let scores =
-            unsafe { std::slice::from_raw_parts_mut(scores_buf.as_mut_ptr().cast::<i32>(), n) };
+        let mut scores: &mut [i32] = &mut [];
 
         let orig_alpha = alpha;
         let mut best = -INF;
@@ -982,7 +1017,20 @@ impl<'a> Searcher<'a> {
         let color = pos.turn();
 
         for i in 0..n {
-            pick_best(&mut moves, scores, i);
+            if i >= base {
+                if i == base {
+                    for j in base..n {
+                        scores_buf[j - base].write(self.score_move(pos, moves[j], tt_move, ply));
+                    }
+                    #[allow(unsafe_code, reason = "view of the initialized prefix of `scores_buf`")]
+                    // SAFETY: `scores_buf[0..n - base]` has just been initialized above.
+                    let init = unsafe {
+                        std::slice::from_raw_parts_mut(scores_buf.as_mut_ptr().cast::<i32>(), n - base)
+                    };
+                    scores = init;
+                }
+                pick_best(&mut moves[base..], scores, i - base);
+            }
             let m = moves[i];
             let is_quiet = !m.is_capture() && !m.is_promotion();
 
@@ -1134,7 +1182,7 @@ impl<'a> Searcher<'a> {
         root_moves.sort_by_key(|&(_, s)| -s);
 
         let mut best_move = root_moves[0].0;
-        let mut best_score = 0;
+        let mut best_score: i32 = 0;
         let mut completed_depth = 0;
 
         self.path.clear();
@@ -1227,7 +1275,7 @@ impl<'a> Searcher<'a> {
                 }
 
                 if window_best <= alpha {
-                    beta = (alpha + beta) / 2;
+                    beta = i32::midpoint(alpha, beta);
                     alpha = (window_best - delta).max(-INF);
                     delta *= 2;
                 } else if window_best >= beta {
@@ -1381,12 +1429,20 @@ fn extract_pv(tt: &Tt, root: &Chess, first: Move, root_hash: u64) -> Vec<Move> {
 
 /// Parses a FEN into a position (shared by the tests of every module).
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test helper: an invalid FEN is a bug in the test")]
 pub fn position(fen: &str) -> Chess {
     use shakmaty::{CastlingMode, fen::Fen};
     fen.parse::<Fen>().unwrap().into_position(CastlingMode::Standard).unwrap()
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "tests are expected to panic on failure"
+)]
 mod tests {
     use super::*;
     use shakmaty::uci::UciMove;
