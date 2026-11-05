@@ -32,7 +32,8 @@
 )]
 
 use shakmaty::zobrist::{Zobrist64, ZobristValue};
-use shakmaty::{Board, Chess, Color, EnPassantMode, Move, Position, Role};
+use shakmaty::attacks::{bishop_attacks, knight_attacks, rook_attacks};
+use shakmaty::{Bitboard, Board, Chess, Color, EnPassantMode, Move, Position, Role};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -164,6 +165,8 @@ const PST: [&[i32; 64]; 6] =
     [&PAWN_PST, &KNIGHT_PST, &BISHOP_PST, &ROOK_PST, &QUEEN_PST, &KING_MG_PST];
 
 /// Material values in centipawns (middlegame / endgame).
+/// Mobility weights per role: (middlegame, endgame centipawns per square, neutral square count).
+const MOBILITY: [(i32, i32, i32); 6] = [(0, 0, 0), (4, 4, 4), (5, 5, 5), (2, 4, 6), (1, 2, 9), (0, 0, 0)];
 const MG_VALUE: [i32; 6] = [100, 320, 330, 500, 900, 0];
 const EG_VALUE: [i32; 6] = [115, 310, 325, 520, 940, 0];
 
@@ -327,6 +330,27 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
             }
         }
 
+        // Squares a piece can usefully move to: not occupied by own pieces and not attacked by
+        // an enemy pawn.
+        let enemy_pawn_attacks = if ci == 0 {
+            shift_east(enemy_pawns >> 8) | shift_west(enemy_pawns >> 8)
+        } else {
+            shift_east(enemy_pawns << 8) | shift_west(enemy_pawns << 8)
+        };
+        let safe = Bitboard(!(u64::from(own) | enemy_pawn_attacks));
+        let occupied = board.occupied();
+
+        // Pawn shield: own pawns directly in front of the king (and one rank further).
+        let king = u64::from(board.kings() & own);
+        if king != 0 {
+            let front1 = if ci == 0 { king << 8 } else { king >> 8 };
+            let front2 = if ci == 0 { front1 << 8 } else { front1 >> 8 };
+            let shield1 = (front1 | shift_east(front1) | shift_west(front1)) & own_pawns;
+            let shield2 = (front2 | shift_east(front2) | shift_west(front2)) & own_pawns;
+            color_score += pack_score(12, 0) * shield1.count_ones() as i32
+                + pack_score(6, 0) * shield2.count_ones() as i32;
+        }
+
         // Non-pawn pieces
         for role in [Role::Knight, Role::Bishop, Role::Rook, Role::Queen, Role::King] {
             let ri = role_index(role);
@@ -337,6 +361,16 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
             let pst = &PIECE_SQ[ci][ri];
             for sq in bb {
                 color_score += pst[sq as usize];
+                let attacks = match role {
+                    Role::Knight => knight_attacks(sq),
+                    Role::Bishop => bishop_attacks(sq, occupied),
+                    Role::Rook => rook_attacks(sq, occupied),
+                    Role::Queen => bishop_attacks(sq, occupied) | rook_attacks(sq, occupied),
+                    _ => continue,
+                };
+                let moves = (attacks & safe).count() as i32;
+                let (mg_w, eg_w, base_moves) = MOBILITY[ri];
+                color_score += pack_score(mg_w * (moves - base_moves), eg_w * (moves - base_moves));
             }
 
             if role == Role::Bishop && count >= 2 {
@@ -591,6 +625,7 @@ const fn score_from_tt(score: i32, ply: usize) -> i32 {
 // ---------------------------------------------------------------------------
 
 const SCORE_TT_MOVE: i32 = 1 << 26;
+const SCORE_LOSING_CAPTURE: i32 = -(1 << 20);
 const SCORE_CAPTURE: i32 = 1 << 22;
 const SCORE_KILLER_1: i32 = 1 << 21;
 const SCORE_KILLER_2: i32 = (1 << 21) - 1;
@@ -598,6 +633,80 @@ const HISTORY_MAX: i32 = 16_384;
 
 /// MVV-LVA ordering score for tactical moves (captures and promotions).
 #[inline]
+/// Static exchange evaluation: does the capture `m` win at least `threshold` centipawns when
+/// both sides keep recapturing on the target square with their least valuable attacker?
+fn see_ge(pos: &Chess, m: Move, threshold: i32) -> bool {
+    let Move::Normal { role, from, capture: Some(victim), to, promotion: None } = m else {
+        return true;
+    };
+    let board = pos.board();
+    let mut swap = MG_VALUE[role_index(victim)] - threshold;
+    if swap < 0 {
+        return false;
+    }
+    swap = MG_VALUE[role_index(role)] - swap;
+    if swap <= 0 {
+        return true;
+    }
+
+    let diagonal = u64::from(board.bishops() | board.queens());
+    let straight = u64::from(board.rooks() | board.queens());
+    let mut occ = u64::from(board.occupied()) ^ (1u64 << from as u32) ^ (1u64 << to as u32);
+    let mut attackers = u64::from(
+        board.attacks_to(to, Color::White, Bitboard(occ))
+            | board.attacks_to(to, Color::Black, Bitboard(occ)),
+    );
+    let mut stm = pos.turn();
+    let mut res = true;
+
+    loop {
+        stm = !stm;
+        attackers &= occ;
+        let stm_attackers = attackers & u64::from(board.by_color(stm));
+        if stm_attackers == 0 {
+            break;
+        }
+        res = !res;
+
+        let mut picked = None;
+        for r in [Role::Pawn, Role::Knight, Role::Bishop, Role::Rook, Role::Queen, Role::King] {
+            let bb = stm_attackers & u64::from(board.by_role(r));
+            if bb != 0 {
+                picked = Some((r, bb.isolate_lowest_one()));
+                break;
+            }
+        }
+        let Some((r, lowest)) = picked else { break };
+        if r == Role::King {
+            // The king can only recapture if the other side has no attacker left.
+            return if attackers & !u64::from(board.by_color(stm)) != 0 { !res } else { res };
+        }
+        swap = MG_VALUE[role_index(r)] - swap;
+        if swap < i32::from(res) {
+            break;
+        }
+        occ ^= lowest;
+        if matches!(r, Role::Pawn | Role::Bishop | Role::Queen) {
+            attackers |= u64::from(bishop_attacks(to, Bitboard(occ))) & diagonal;
+        }
+        if matches!(r, Role::Rook | Role::Queen) {
+            attackers |= u64::from(rook_attacks(to, Bitboard(occ))) & straight;
+        }
+    }
+    res
+}
+
+/// A plain capture of a more valuable piece by a less valuable one is never losing; for the
+/// others the exchange is evaluated.
+fn losing_capture(pos: &Chess, m: Move) -> bool {
+    match m {
+        Move::Normal { role, capture: Some(victim), promotion: None, .. } => {
+            MG_VALUE[role_index(victim)] < MG_VALUE[role_index(role)] && !see_ge(pos, m, 0)
+        }
+        _ => false,
+    }
+}
+
 fn score_tactical(m: Move) -> i32 {
     let victim = m.capture().map_or(0, |r| MG_VALUE[role_index(r)]);
     let promo = m.promotion().map_or(0, |r| MG_VALUE[role_index(r)]);
@@ -726,6 +835,9 @@ impl<'a> Searcher<'a> {
             return SCORE_TT_MOVE;
         }
         if m.is_capture() || m.is_promotion() {
+            if losing_capture(pos, m) {
+                return SCORE_LOSING_CAPTURE;
+            }
             return score_tactical(m);
         }
         if ply < MAX_PLY {
@@ -847,7 +959,7 @@ impl<'a> Searcher<'a> {
                 // Re-check delta pruning in case `alpha` was raised by a previous capture
                 let gain = m.capture().map_or(0, |r| MG_VALUE[role_index(r)])
                     + m.promotion().map_or(0, |r| MG_VALUE[role_index(r)] - MG_VALUE[0]);
-                if stand_pat + gain + 200 < alpha {
+                if stand_pat + gain + 200 < alpha || losing_capture(pos, m) {
                     continue;
                 }
             }
