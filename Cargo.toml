@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.99.1"
 
 [dependencies]
+arrayvec = "0.7.8"
 # glow (OpenGL) backend instead of the new default wgpu: much smaller binary,
 # faster startup and works on old GPUs / VMs.
 eframe = { version = "0.37", default-features = false, features = [

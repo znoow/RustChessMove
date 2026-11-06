@@ -18,35 +18,14 @@ fn report_error(args: Arguments<'_>) {
     use std::fmt::Write as _;
 
     const MB_ICONERROR: u32 = 0x10;
-    /// Null-terminated UTF-16 encoding of `"RustChessMove"`, precomputed at compile time.
-    const CAPTION: [u16; 14] = [
-        b'R' as u16,
-        b'u' as u16,
-        b's' as u16,
-        b't' as u16,
-        b'C' as u16,
-        b'h' as u16,
-        b'e' as u16,
-        b's' as u16,
-        b's' as u16,
-        b'M' as u16,
-        b'o' as u16,
-        b'v' as u16,
-        b'e' as u16,
-        0,
-    ];
 
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn MessageBoxW(
-            hwnd: *mut c_void,
-            text: *const u16,
-            caption: *const u16,
-            kind: u32,
-        ) -> i32;
+        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
     }
 
     struct WideBuf(Vec<u16>);
+
     impl std::fmt::Write for WideBuf {
         fn write_str(&mut self, s: &str) -> std::fmt::Result {
             self.0.extend(s.encode_utf16());
@@ -54,6 +33,7 @@ fn report_error(args: Arguments<'_>) {
         }
     }
 
+    let caption: Vec<u16> = "RustChessMove".encode_utf16().chain(Some(0)).collect();
     let mut text = WideBuf(Vec::with_capacity(128));
     let _ = text.write_fmt(args);
     text.0.push(0);
@@ -61,7 +41,7 @@ fn report_error(args: Arguments<'_>) {
     // SAFETY: both pointers refer to valid NUL-terminated UTF-16 strings that
     // stay alive for the whole duration of the call; a null owner window is allowed.
     unsafe {
-        MessageBoxW(std::ptr::null_mut(), text.0.as_ptr(), CAPTION.as_ptr(), MB_ICONERROR);
+        MessageBoxW(std::ptr::null_mut(), text.0.as_ptr(), caption.as_ptr(), MB_ICONERROR);
     }
 }
 

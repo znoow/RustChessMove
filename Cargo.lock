@@ -6,6 +6,7 @@ version = 4
 name = "RustChessMove"
 version = "0.3.0"
 dependencies = [
+ "arrayvec",
  "eframe",
  "egui",
  "shakmaty",

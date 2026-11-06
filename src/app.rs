@@ -1,12 +1,4 @@
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "UI geometry: board coordinates (0..8), square counts and zoom percentages are tiny, \
-              so converting between integer and float types is exact in practice"
-)]
-
+use egui::emath::Numeric as _;
 use egui::{Align2, Color32, FontId, Galley, Pos2, Rect, Sense, Vec2};
 use shakmaty::san::SanPlus;
 use shakmaty::{
@@ -111,7 +103,9 @@ impl Engines {
     /// Shuts Reckless down after a long pause between searches, which gives back the memory
     /// of its network and hash table. Asks for a repaint when it will be time to check again.
     fn release_idle(&self, ctx: &egui::Context) {
-        let Ok(mut slot) = self.reckless.try_lock() else { return };
+        let Ok(mut slot) = self.reckless.try_lock() else {
+            return;
+        };
         match slot.as_ref() {
             Some(engine) if engine.idle_for() >= ENGINE_IDLE_RELEASE => *slot = None,
             Some(_) => ctx.request_repaint_after(ENGINE_IDLE_RELEASE),
@@ -167,12 +161,14 @@ const DEFAULT_THINK_TIME_SECS: u64 = 1;
 const COORD_MARGIN: f32 = 3.0;
 
 /// Zoom of the board and of the palettes (percent of `BASE_BOARD_SIZE`).
-const DEFAULT_BOARD_SCALE_PCT: u32 = 100;
-const MIN_BOARD_SCALE_PCT: u32 = 50;
-const MAX_BOARD_SCALE_PCT: u32 = 150;
+const DEFAULT_BOARD_SCALE_PCT: u16 = 100;
+const MIN_BOARD_SCALE_PCT: u16 = 50;
+const MAX_BOARD_SCALE_PCT: u16 = 150;
+
 /// Side of the board in pixels at 100 %. It does not depend on the window size, so
 /// resizing the window never changes the board: only the zoom slider does.
 const BASE_BOARD_SIZE: f32 = 480.0;
+
 /// The zoom slider moves in steps of this many percent. Fewer distinct sizes also keep
 /// the glyph cache of the piece font small.
 const BOARD_SCALE_STEP_PCT: f64 = 5.0;
@@ -180,10 +176,13 @@ const BOARD_SCALE_STEP_PCT: f64 = 5.0;
 /// Size of the "Calculate next move" button: a bit bigger than "Flip Board" / "Reset Board".
 const CALCULATE_BUTTON_WIDTH: f32 = 210.0;
 const CALCULATE_BUTTON_HEIGHT: f32 = 48.0;
+
 /// How many points the caption of the Calculate button is moved to the left of the exact centre.
 const CALCULATE_CAPTION_SHIFT_LEFT: f32 = 3.0;
+
 /// Space (points) between the "♟" icon and the "Calculate next move" text.
 const CALCULATE_ICON_GAP: f32 = 3.0;
+
 /// Below this board width the status box is placed under the Calculate button, not beside it.
 const CALCULATE_ROW_MIN_WIDTH: f32 = 400.0;
 
@@ -200,7 +199,7 @@ struct Settings {
     auto_move: bool,
     engine_color: Color,
     engine_kind: EngineKind,
-    board_scale_pct: u32,
+    board_scale_pct: u16,
 }
 
 /// The external engine process is shut down after this long without a search, which
@@ -213,15 +212,80 @@ const PALETTE_ROLES: [Role; 5] = [Role::Queen, Role::Rook, Role::Bishop, Role::K
 
 /// Square shown at visual position (`row`, `col`), counted from the top left of the board.
 #[inline]
-const fn square_at(row: usize, col: usize, flipped: bool) -> Square {
+const fn square_at(row: u8, col: u8, flipped: bool) -> Square {
     let (rank, file) = if flipped { (row, 7 - col) } else { (7 - row, col) };
-    Square::new((rank * 8 + file) as u32)
+    Square::new(rank as u32 * 8 + file as u32)
 }
 
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "independent UI flags (mirrored, auto-move, ...): an enum state machine would not fit"
-)]
+#[inline]
+fn square_at_pos(board_rect: Rect, square_size: f32, flipped: bool, pos: Pos2) -> Option<Square> {
+    if !board_rect.contains(pos) {
+        return None;
+    }
+    // `Numeric::from_f64` saturates (negative or NaN gives 0); `min(7)` covers the inclusive
+    // right/bottom edge of the rectangle.
+    let col = u8::from_f64(f64::from(((pos.x - board_rect.min.x) / square_size).floor())).min(7);
+    let row = u8::from_f64(f64::from(((pos.y - board_rect.min.y) / square_size).floor())).min(7);
+    Some(square_at(row, col, flipped))
+}
+
+#[inline]
+const fn role_order_key(role: Role) -> u8 {
+    match role {
+        Role::Pawn => 1,
+        Role::Knight => 2,
+        Role::Bishop => 3,
+        Role::Rook => 4,
+        Role::Queen => 5,
+        Role::King => 6,
+    }
+}
+
+#[inline]
+const fn role_galley(galleys: &[Arc<Galley>; 6], role: Role) -> &Arc<Galley> {
+    match role {
+        Role::Pawn => &galleys[0],
+        Role::Knight => &galleys[1],
+        Role::Bishop => &galleys[2],
+        Role::Rook => &galleys[3],
+        Role::Queen => &galleys[4],
+        Role::King => &galleys[5],
+    }
+}
+
+/// Alpha of the legal-move dots: they pulse smoothly between 100% and 50% intensity (1 s down,
+/// 1 s up), so a piece under a dot becomes clearly visible while the dot is faint.
+#[inline]
+fn pulse_alpha(time: f64) -> u8 {
+    let pulse = 0.25_f64.mul_add((std::f64::consts::PI * time).cos(), 0.75);
+    // `Numeric::from_f64` saturates, so the result is always a valid alpha value.
+    u8::from_f64((180.0 * pulse).round())
+}
+
+struct BoardSquarePaint<'a> {
+    painter: &'a egui::Painter,
+    board_rect: Rect,
+    square_size: f32,
+    bold_offset: f32,
+    coord_font: &'a FontId,
+    role_galleys: &'a [Arc<Galley>; 6],
+    last_move_bb: Bitboard,
+    legal_dests: Bitboard,
+    legal_hint_color: Color32,
+}
+
+#[derive(Default)]
+struct BoardOrientation {
+    /// Mirrored board: White's army stands on the 8th-rank side and moves down, Black's
+    /// army stands on the 1st-rank side and moves up (like a screenshot taken from
+    /// Black's point of view). It is detected automatically from the piece placement.
+    mirrored: bool,
+    /// True when the board has changed and `refresh_orientation` needs to run before rendering.
+    dirty: bool,
+    /// True when the board is visually flipped on screen.
+    flipped: bool,
+}
+
 pub struct RustChessMoveApp {
     // Game & Board State
     board: Board,
@@ -236,13 +300,7 @@ pub struct RustChessMoveApp {
     castling: Bitboard,
     /// En passant target square, only known right after a move made via `apply_move`.
     ep_square: Option<Square>,
-    /// Mirrored board: White's army stands on the 8th-rank side and moves down, Black's
-    /// army stands on the 1st-rank side and moves up (like a screenshot taken from
-    /// Black's point of view). It is detected automatically from the piece placement
-    /// and can be toggled by hand. Flipping the board on screen never changes it.
-    mirrored: bool,
-    /// True when the board has changed and `refresh_orientation` needs to run before rendering.
-    orientation_dirty: bool,
+    orientation: BoardOrientation,
 
     // UI & Interaction state
     selected_square: Option<Square>,
@@ -253,9 +311,8 @@ pub struct RustChessMoveApp {
     dragged_pos: Option<Pos2>,
     /// Castling rights as they were when the current drag from the board started.
     drag_castling: Bitboard,
-    flipped: bool,
     /// Zoom of the board and of the piece palettes, in percent (100 = `BASE_BOARD_SIZE`).
-    board_scale_pct: u32,
+    board_scale_pct: u16,
     /// The "Options & Controls" dialog: `Some(edited copy)` while it is open.
     settings_dialog: Option<Settings>,
 
@@ -263,7 +320,6 @@ pub struct RustChessMoveApp {
     think_time_secs: u64,
     auto_move: bool,
     engine_color: Color, // Color::Black or Color::White
-
     /// When the running search started (`None`: no search is running).
     calculating_since: Option<Instant>,
 
@@ -290,36 +346,29 @@ impl RustChessMoveApp {
         let (tx, rx) = channel();
         let engine_kind =
             if engines.candidates.is_empty() { EngineKind::Builtin } else { EngineKind::Reckless };
+
         Self {
             board: Board::default(),
             turn: Color::White,
             last_move: None,
             castling: Bitboard::CORNERS,
             ep_square: None,
-            mirrored: false,
-            orientation_dirty: false,
-
+            orientation: BoardOrientation::default(),
             selected_square: None,
             selection_cache: None,
             dragged_piece: None,
             dragged_pos: None,
             drag_castling: Bitboard::EMPTY,
-            flipped: false,
             board_scale_pct: DEFAULT_BOARD_SCALE_PCT,
             settings_dialog: None,
-
             think_time_secs: DEFAULT_THINK_TIME_SECS,
             auto_move: true,
             engine_color: Color::Black, // Default: engine plays Black
-
             calculating_since: None,
-
             status_message: "RustChessMove ready. Move pieces or click 'Calculate next move'."
                 .to_owned(),
-
             engine_kind,
             engines: Arc::new(engines),
-
             search_id: 0,
             stop_flag: Arc::new(AtomicBool::new(false)),
             tx,
@@ -337,7 +386,7 @@ impl RustChessMoveApp {
         self.ep_square = None;
         self.last_move = None; // an engine highlight no longer matches the position
         self.selection_cache = None;
-        self.orientation_dirty = true;
+        self.orientation.dirty = true;
         if self.is_calculating() {
             self.cancel_search();
             "Position changed: calculation cancelled.".clone_into(&mut self.status_message);
@@ -367,14 +416,14 @@ impl RustChessMoveApp {
     /// Color whose army stands on the 1st-rank side of the board: White normally,
     /// Black on a mirrored board.
     const fn rank1_color(&self) -> Color {
-        if self.mirrored { Color::Black } else { Color::White }
+        if self.orientation.mirrored { Color::Black } else { Color::White }
     }
 
     /// A mirrored board is handled as a normal one with the colors swapped (the squares
     /// stay the same, so moves can be used on the real board unchanged). Swapping twice
     /// gives the original back, so this converts in both directions.
     fn swap_if_mirrored(&self, board: Board, turn: Color) -> (Board, Color) {
-        if self.mirrored { (board.into_swapped_colors(), !turn) } else { (board, turn) }
+        if self.orientation.mirrored { (board.into_swapped_colors(), !turn) } else { (board, turn) }
     }
 
     /// Records that a piece left (or was captured on) `sq`, which may end castling rights:
@@ -400,7 +449,6 @@ impl RustChessMoveApp {
         let rooks = self.board.rooks();
         let c1_bb = self.board.by_color(c1);
         let c8_bb = self.board.by_color(c8);
-
         let mut valid = Bitboard::EMPTY;
         if (kings & c1_bb).contains(Square::E1) {
             valid |= rooks & c1_bb & (Bitboard::from(Square::A1) | Bitboard::from(Square::H1));
@@ -417,26 +465,24 @@ impl RustChessMoveApp {
     fn refresh_orientation(&mut self) {
         let white_bb = self.board.by_color(Color::White);
         let black_bb = self.board.by_color(Color::Black);
-        let white_count = white_bb.count();
-        let black_count = black_bb.count();
-
+        let white_count = u32::try_from(white_bb.count()).unwrap_or(0);
+        let black_count = u32::try_from(black_bb.count()).unwrap_or(0);
         if white_count >= 5 && black_count >= 5 {
-            let mean = |bb: Bitboard, count: usize| -> f32 {
-                let sum: u32 = bb.into_iter().map(|sq| sq as u32 >> 3).sum();
-                sum as f32 / count as f32
-            };
-            let white_mean = mean(white_bb, white_count);
-            let black_mean = mean(black_bb, black_count);
-            if (white_mean - black_mean).abs() >= 1.5 {
-                let mirrored = white_mean > black_mean;
-                if mirrored != self.mirrored {
+            let rank_sum =
+                |bb: Bitboard| -> u32 { bb.into_iter().map(|sq| u32::from(sq) >> 3).sum() };
+            let white_prod = rank_sum(white_bb) * black_count;
+            let black_prod = rank_sum(black_bb) * white_count;
+            let diff = white_prod.abs_diff(black_prod);
+            if 2 * diff >= 3 * white_count * black_count {
+                let mirrored = white_prod > black_prod;
+                if mirrored != self.orientation.mirrored {
                     // The cached legal moves were generated for the other orientation.
-                    self.mirrored = mirrored;
+                    self.orientation.mirrored = mirrored;
                     self.selection_cache = None;
                 }
             }
         }
-        self.orientation_dirty = false;
+        self.orientation.dirty = false;
     }
 
     /// The rank on which a pawn of `color` has reached its last rank and has to be
@@ -484,6 +530,7 @@ impl RustChessMoveApp {
     /// side). Fails, as any setup does, when the side that would not be on turn is in check.
     fn position_for(&self, turn: Color) -> Result<Chess, String> {
         validate_kings(&self.board)?;
+
         if (self.board.pawns() & Bitboard::BACKRANKS).any() {
             return Err(
                 "A pawn is on its last rank. Drag a piece from the Palette onto it to replace it."
@@ -577,7 +624,6 @@ impl RustChessMoveApp {
 
         self.search_id += 1;
         self.stop_flag = Arc::new(AtomicBool::new(false));
-
         let search_id = self.search_id;
         let think_time = Duration::from_secs(self.think_time_secs);
         let engines = Arc::clone(&self.engines);
@@ -588,7 +634,8 @@ impl RustChessMoveApp {
 
         let spawned = std::thread::Builder::new().name("engine-search".into()).spawn(move || {
             let (result, engine_name, note) = engines.search(kind, &chess_pos, think_time, &stop);
-            let _ = tx.send(EngineResult { search_id, position: chess_pos, result, engine_name, note });
+            let _ =
+                tx.send(EngineResult { search_id, position: chess_pos, result, engine_name, note });
             // Wake the UI up so the result shows immediately, even without mouse movement.
             ctx.request_repaint();
         });
@@ -654,7 +701,7 @@ impl RustChessMoveApp {
         legal_moves
             .iter()
             .filter(|m| m.from() == Some(from) && Self::move_target(**m) == to)
-            .max_by_key(|m| m.promotion().map_or(0, |r| r as u8))
+            .max_by_key(|m| m.promotion().map_or(0, role_order_key))
             .copied()
     }
 
@@ -665,7 +712,8 @@ impl RustChessMoveApp {
             None => format!("{:+.2}", f64::from(result.score) / 100.0),
         };
         let nodes = if result.nodes >= 1_000_000 {
-            format!("{:.1}M nodes", result.nodes as f64 / 1e6)
+            let tenths = (result.nodes + 50_000) / 100_000;
+            format!("{}.{}M nodes", tenths / 10, tenths % 10)
         } else {
             format!("{}k nodes", result.nodes / 1000)
         };
@@ -811,7 +859,6 @@ impl RustChessMoveApp {
         let painter = ui.painter();
         let icon = painter.layout_no_wrap("♟".to_owned(), font.clone(), color);
         let text = painter.layout_no_wrap("Calculate next move".to_owned(), font, color);
-
         let gap = CALCULATE_ICON_GAP;
         let total_w = icon.size().x + gap + text.size().x;
         let center = response.rect.center();
@@ -857,7 +904,6 @@ impl RustChessMoveApp {
                 Color::White => white_galley,
                 Color::Black => black_galley,
             };
-
             // The caption cell is as tall as the tiles and the text is centred in it, so it
             // lines up vertically with the five piece tiles on its right.
             let btn_size = Vec2::splat(44.0 * scale);
@@ -875,6 +921,7 @@ impl RustChessMoveApp {
             };
             let btn_font = FontId::proportional((28.0 * scale).round());
             let stroke = egui::Stroke::new(1.0, Color32::from_gray(110));
+
             let (primary_down, interact_pos) =
                 ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
 
@@ -920,7 +967,8 @@ impl RustChessMoveApp {
 
     /// Zoom factor of the board and palettes (1.0 = `BASE_BOARD_SIZE`).
     fn board_scale(&self) -> f32 {
-        self.board_scale_pct.clamp(MIN_BOARD_SCALE_PCT, MAX_BOARD_SCALE_PCT) as f32 / 100.0
+        let clamped = self.board_scale_pct.clamp(MIN_BOARD_SCALE_PCT, MAX_BOARD_SCALE_PCT);
+        f32::from(clamped) / 100.0
     }
 
     /// Updates and returns the cached `(legal_moves, legal_dests_for_selected)` for the
@@ -999,7 +1047,7 @@ impl RustChessMoveApp {
         self.board.set_piece_at(from, piece);
         self.castling = self.drag_castling;
         self.selection_cache = None;
-        self.orientation_dirty = true;
+        self.orientation.dirty = true;
     }
 
     /// Handles a piece released after a drag. `src` is the square it was lifted from, or
@@ -1050,11 +1098,13 @@ impl RustChessMoveApp {
             }
             return;
         };
+
         if sel_sq == clicked_sq {
             self.selected_square = None;
             self.selection_cache = None;
             return;
         }
+
         let Some(selected) = self.board.piece_at(sel_sq) else {
             self.selected_square = None;
             self.selection_cache = None;
@@ -1066,6 +1116,7 @@ impl RustChessMoveApp {
             .selection_cache
             .as_ref()
             .and_then(|(_, moves, _)| Self::find_legal_move(moves, sel_sq, clicked_sq));
+
         if let Some(m) = found_move {
             self.apply_move_for(m, selected.color);
         } else if self.board.piece_at(clicked_sq).is_some() {
@@ -1095,6 +1146,68 @@ impl RustChessMoveApp {
         self.status_message = format!("Removed piece from {sq:?}");
     }
 
+    fn paint_board_square(&self, ctx: &BoardSquarePaint<'_>, row: u8, col: u8) {
+        let light_square_color = Color32::from_rgb(240, 217, 181);
+        let dark_square_color = Color32::from_rgb(181, 136, 99);
+        let highlight_move_color = Color32::from_rgba_unmultiplied(205, 210, 106, 180);
+        let selected_square_color = Color32::from_rgba_unmultiplied(100, 110, 255, 180);
+
+        let sq = square_at(row, col, self.orientation.flipped);
+        let is_light = (row + col) & 1 == 0;
+        let sq_color = if is_light { light_square_color } else { dark_square_color };
+
+        let sq_min =
+            ctx.board_rect.min + Vec2::new(f32::from(col), f32::from(row)) * ctx.square_size;
+        let sq_rect = Rect::from_min_size(sq_min, Vec2::splat(ctx.square_size));
+
+        ctx.painter.rect_filled(sq_rect, 0.0, sq_color);
+
+        if ctx.last_move_bb.contains(sq) {
+            ctx.painter.rect_filled(sq_rect, 0.0, highlight_move_color);
+        }
+        if self.selected_square == Some(sq) {
+            ctx.painter.rect_filled(sq_rect, 0.0, selected_square_color);
+        }
+
+        let label_color = if is_light { dark_square_color } else { light_square_color };
+        let coord_margin_vec = Vec2::splat(COORD_MARGIN);
+        if col == 0 {
+            Self::bold_text(
+                ctx.painter,
+                sq_rect.min + coord_margin_vec,
+                Align2::LEFT_TOP,
+                sq.rank().char(),
+                ctx.coord_font.clone(),
+                label_color,
+                ctx.bold_offset,
+            );
+        }
+        if row == 7 {
+            Self::bold_text(
+                ctx.painter,
+                sq_rect.max - coord_margin_vec,
+                Align2::RIGHT_BOTTOM,
+                sq.file().char(),
+                ctx.coord_font.clone(),
+                label_color,
+                ctx.bold_offset,
+            );
+        }
+
+        if let Some(piece) = self.board.piece_at(sq) {
+            let galley = role_galley(ctx.role_galleys, piece.role);
+            Self::draw_piece_galley(ctx.painter, sq_rect.center(), piece.color, galley);
+        }
+
+        if ctx.legal_dests.contains(sq) {
+            ctx.painter.circle_filled(
+                sq_rect.center(),
+                ctx.square_size * 0.18,
+                ctx.legal_hint_color,
+            );
+        }
+    }
+
     /// Render 8x8 Chess Board. Its size comes only from the zoom slider.
     fn render_board(&mut self, ui: &mut egui::Ui) {
         let board_size = BASE_BOARD_SIZE * self.board_scale();
@@ -1102,7 +1215,7 @@ impl RustChessMoveApp {
             ui.allocate_painter(Vec2::splat(board_size), Sense::click_and_drag());
         let board_rect = response.rect;
         let square_size = board_size / 8.0;
-        let flipped = self.flipped;
+        let flipped = self.orientation.flipped;
 
         // Read pointer state and animation time in a single lock of `egui::Context`.
         let (pointer_pos, any_released, time) = ui.input(|i| {
@@ -1116,105 +1229,43 @@ impl RustChessMoveApp {
             self.dragged_pos = Some(pos);
         }
 
-        let hovered_square = pointer_pos.and_then(|pos| {
-            if !board_rect.contains(pos) {
-                return None;
-            }
-            let col = ((pos.x - board_rect.min.x) / square_size).floor() as usize;
-            let row = ((pos.y - board_rect.min.y) / square_size).floor() as usize;
-            (col < 8 && row < 8).then(|| square_at(row, col, flipped))
-        });
+        let hovered_square =
+            pointer_pos.and_then(|pos| square_at_pos(board_rect, square_size, flipped, pos));
 
         self.handle_board_input(&response, hovered_square, any_released);
 
         self.ensure_selection_cache();
-        let legal_dests_for_selected =
+        let legal_dests =
             self.selection_cache.as_ref().map_or(Bitboard::EMPTY, |(_, _, dests)| *dests);
 
-        // Colors
-        let light_square_color = Color32::from_rgb(240, 217, 181);
-        let dark_square_color = Color32::from_rgb(181, 136, 99);
-        let highlight_move_color = Color32::from_rgba_unmultiplied(205, 210, 106, 180);
-        let selected_square_color = Color32::from_rgba_unmultiplied(100, 110, 255, 180);
-        // The green dots pulse smoothly between 100% and 50% intensity (1 s down, 1 s up),
-        // so a piece under a dot becomes clearly visible while the dot is faint.
-        let pulse = 0.25_f32.mul_add((std::f64::consts::PI * time).cos() as f32, 0.75);
-        let legal_hint_color =
-            Color32::from_rgba_unmultiplied(40, 180, 40, (180.0 * pulse).round() as u8);
-        if legal_dests_for_selected.any() {
+        let legal_hint_color = Color32::from_rgba_unmultiplied(40, 180, 40, pulse_alpha(time));
+        if legal_dests.any() {
             // Keep animating, but only while there are dots to animate.
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         }
 
-        // Pre-layout the 6 role glyphs once for the entire 64-square grid
         let role_galleys = Self::layout_role_galleys(&painter, square_size);
         let coord_font = FontId::proportional(14.0);
-        // egui has no bold font, so the coordinates are drawn twice, one physical pixel apart.
         let bold_offset = 1.0 / ui.ctx().pixels_per_point();
-        let sq_size_vec = Vec2::splat(square_size);
-        let coord_margin_vec = Vec2::splat(COORD_MARGIN);
-        let hint_radius = square_size * 0.18;
         let last_move_bb = self
             .last_move
             .map_or(Bitboard::EMPTY, |(from, to)| Bitboard::from(from) | Bitboard::from(to));
 
-        // Render board grid
-        for row in 0..8 {
-            for col in 0..8 {
-                let sq = square_at(row, col, flipped);
-                let is_light = (row + col) & 1 == 0;
-                let sq_color = if is_light { light_square_color } else { dark_square_color };
-                let sq_min = board_rect.min + Vec2::new(col as f32, row as f32) * square_size;
-                let sq_rect = Rect::from_min_size(sq_min, sq_size_vec);
+        let paint_ctx = BoardSquarePaint {
+            painter: &painter,
+            board_rect,
+            square_size,
+            bold_offset,
+            coord_font: &coord_font,
+            role_galleys: &role_galleys,
+            last_move_bb,
+            legal_dests,
+            legal_hint_color,
+        };
 
-                painter.rect_filled(sq_rect, 0.0, sq_color);
-
-                // Highlights: last engine move (source & destination) and selection
-                if last_move_bb.contains(sq) {
-                    painter.rect_filled(sq_rect, 0.0, highlight_move_color);
-                }
-                if self.selected_square == Some(sq) {
-                    painter.rect_filled(sq_rect, 0.0, selected_square_color);
-                }
-
-                // Coordinate annotations on board edges
-                let label_color = if is_light { dark_square_color } else { light_square_color };
-
-                // Ranks: top-left corner; files: bottom-right corner (point-symmetric,
-                // same 4 px distance from the square edges).
-                if col == 0 {
-                    Self::bold_text(
-                        &painter,
-                        sq_rect.min + coord_margin_vec,
-                        Align2::LEFT_TOP,
-                        sq.rank().char(),
-                        coord_font.clone(),
-                        label_color,
-                        bold_offset,
-                    );
-                }
-                if row == 7 {
-                    Self::bold_text(
-                        &painter,
-                        sq_rect.max - coord_margin_vec,
-                        Align2::RIGHT_BOTTOM,
-                        sq.file().char(),
-                        coord_font.clone(),
-                        label_color,
-                        bold_offset,
-                    );
-                }
-
-                if let Some(piece) = self.board.piece_at(sq)
-                    && let Some(galley) = role_galleys.get(piece.role as usize - 1)
-                {
-                    Self::draw_piece_galley(&painter, sq_rect.center(), piece.color, galley);
-                }
-
-                // Legal destination hint, drawn on top of the piece it may capture
-                if legal_dests_for_selected.contains(sq) {
-                    painter.circle_filled(sq_rect.center(), hint_radius, legal_hint_color);
-                }
+        for row in 0u8..8 {
+            for col in 0u8..8 {
+                self.paint_board_square(&paint_ctx, row, col);
             }
         }
 
@@ -1237,8 +1288,8 @@ impl RustChessMoveApp {
         self.selection_cache = None;
         self.castling = Bitboard::CORNERS;
         self.ep_square = None;
-        self.mirrored = false;
-        self.orientation_dirty = false;
+        self.orientation.mirrored = false;
+        self.orientation.dirty = false;
         "Board reset to initial position.".clone_into(&mut self.status_message);
     }
 
@@ -1266,6 +1317,7 @@ impl RustChessMoveApp {
         let Some(mut draft) = self.settings_dialog else {
             return;
         };
+
         let reckless_available = !self.engines.candidates.is_empty();
         let (mut ok, mut cancel) = (false, false);
 
@@ -1288,10 +1340,9 @@ impl RustChessMoveApp {
                 ui.label("Thinking time (seconds):");
                 ui.add(egui::Slider::new(&mut draft.think_time_secs, 1..=30));
             });
-
             ui.add_space(5.0);
-            ui.checkbox(&mut draft.auto_move, "Move automatically");
 
+            ui.checkbox(&mut draft.auto_move, "Move automatically");
             ui.add_space(10.0);
 
             // Engine side selector (Black or White)
@@ -1300,7 +1351,6 @@ impl RustChessMoveApp {
                 ui.radio_value(&mut draft.engine_color, Color::Black, "Black");
                 ui.radio_value(&mut draft.engine_color, Color::White, "White");
             });
-
             ui.add_space(10.0);
 
             // Which engine calculates the moves
@@ -1319,7 +1369,6 @@ impl RustChessMoveApp {
                     .small(),
                 );
             }
-
             ui.add_space(10.0);
 
             // Zoom of the board and of the White / Black palettes
@@ -1337,7 +1386,6 @@ impl RustChessMoveApp {
                     draft.board_scale_pct = DEFAULT_BOARD_SCALE_PCT;
                 }
             });
-
             ui.add_space(10.0);
             ui.separator();
 
@@ -1422,11 +1470,10 @@ impl RustChessMoveApp {
         });
 
         ui.add_space(8.0);
-
         let half = ((row_width - spacing) / 2.0).clamp(80.0, 200.0);
         ui.horizontal(|ui| {
             if wide_button(ui, true, "🔄 Flip Board", half, 32.0) {
-                self.flipped = !self.flipped;
+                self.orientation.flipped = !self.orientation.flipped;
             }
             if wide_button(ui, true, "♻ Reset Board", half, 32.0) {
                 self.reset_board();
@@ -1464,7 +1511,7 @@ impl eframe::App for RustChessMoveApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.orientation_dirty {
+        if self.orientation.dirty {
             self.refresh_orientation();
         }
 
@@ -1482,17 +1529,14 @@ impl eframe::App for RustChessMoveApp {
             // The board can be larger than the window: scroll instead of clipping.
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                 // Top piece palette (Black if not flipped, White if flipped)
-                let top_color = if self.flipped { Color::White } else { Color::Black };
+                let top_color = if self.orientation.flipped { Color::White } else { Color::Black };
                 self.render_palette(ui, top_color);
-
                 ui.add_space(5.0);
 
                 self.render_board(ui);
-
                 ui.add_space(5.0);
 
                 self.render_palette(ui, !top_color);
-
                 ui.add_space(10.0);
 
                 self.render_action_bar(ui, &ctx);
@@ -1504,13 +1548,6 @@ impl eframe::App for RustChessMoveApp {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    reason = "tests are expected to panic on failure"
-)]
 mod tests {
     use super::*;
 
@@ -1686,9 +1723,9 @@ mod tests {
     fn test_board_scale_is_clamped() {
         let mut app = test_app();
         app.board_scale_pct = 1;
-        assert_eq!(app.board_scale(), MIN_BOARD_SCALE_PCT as f32 / 100.0);
+        assert_eq!(app.board_scale(), f32::from(MIN_BOARD_SCALE_PCT) / 100.0);
         app.board_scale_pct = 10_000;
-        assert_eq!(app.board_scale(), MAX_BOARD_SCALE_PCT as f32 / 100.0);
+        assert_eq!(app.board_scale(), f32::from(MAX_BOARD_SCALE_PCT) / 100.0);
     }
 
     #[test]
@@ -1840,7 +1877,8 @@ mod tests {
     fn test_calculate_with_the_opponent_in_check_explains_it() {
         // 1.e4 f6 2.Qh5+ : Black is in check (not mate) and has to move.
         let mut app = test_app();
-        for (from, to) in [(Square::E2, Square::E4), (Square::F7, Square::F6), (Square::D1, Square::H5)]
+        for (from, to) in
+            [(Square::E2, Square::E4), (Square::F7, Square::F6), (Square::D1, Square::H5)]
         {
             app.click_square(from);
             app.click_square(to);
@@ -1962,7 +2000,7 @@ mod tests {
         app.board.set_piece_at(Square::C8, Role::Pawn.of(Color::White));
         app.board.set_piece_at(Square::D1, Role::Pawn.of(Color::Black));
         for flipped in [false, true] {
-            app.flipped = flipped;
+            app.orientation.flipped = flipped;
             assert!(app.is_pawn_on_last_rank(Square::C8));
             assert!(app.is_pawn_on_last_rank(Square::D1));
         }
@@ -2024,11 +2062,11 @@ mod tests {
     #[test]
     fn test_mirrored_board_is_detected_and_reset() {
         let mut app = mirrored_start();
-        assert!(app.mirrored);
+        assert!(app.orientation.mirrored);
         app.reset_board();
-        assert!(!app.mirrored);
+        assert!(!app.orientation.mirrored);
         app.refresh_orientation();
-        assert!(!app.mirrored);
+        assert!(!app.orientation.mirrored);
     }
 
     #[test]
@@ -2054,20 +2092,20 @@ mod tests {
         assert!(app.selection_cache.is_some());
         app.board.flip_vertical();
         app.refresh_orientation();
-        assert!(app.mirrored);
+        assert!(app.orientation.mirrored);
         assert!(app.selection_cache.is_none());
     }
 
     #[test]
     fn test_sparse_positions_keep_the_orientation() {
         let mut app = bare_kings();
-        app.mirrored = true;
+        app.orientation.mirrored = true;
         app.refresh_orientation();
-        assert!(app.mirrored);
+        assert!(app.orientation.mirrored);
 
-        app.mirrored = false;
+        app.orientation.mirrored = false;
         app.refresh_orientation();
-        assert!(!app.mirrored);
+        assert!(!app.orientation.mirrored);
     }
 
     #[test]
@@ -2109,7 +2147,7 @@ mod tests {
         app.board.set_piece_at(Square::G1, Role::Pawn.of(Color::Black));
 
         for flipped in [false, true] {
-            app.flipped = flipped;
+            app.orientation.flipped = flipped;
             assert!(app.is_pawn_on_last_rank(Square::C8));
             assert!(app.is_pawn_on_last_rank(Square::D1));
             assert!(!app.is_pawn_on_last_rank(Square::F8));
@@ -2157,7 +2195,8 @@ mod tests {
     fn test_missing_reckless_falls_back_to_the_built_in_engine() {
         let mut app = test_app();
         app.engine_kind = EngineKind::Reckless;
-        app.engines = Arc::new(Engines::new(vec![PathBuf::from("/definitely/not/here/reckless")], 1));
+        app.engines =
+            Arc::new(Engines::new(vec![PathBuf::from("/definitely/not/here/reckless")], 1));
         app.think_time_secs = 1;
         app.engine_color = Color::White;
 

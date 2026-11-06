@@ -23,11 +23,13 @@ pub const ENGINE_PATH_ENV: &str = "RUSTCHESSMOVE_RECKLESS";
 /// whole table as soon as it is allocated, so the size directly becomes RAM usage.
 const MIN_HASH_MB: usize = 16;
 const MAX_HASH_MB: usize = 512;
+
 /// A search fills roughly this much table per thread and second of thinking.
 const HASH_MB_PER_THREAD_SECOND: usize = 4;
 
 /// How long the engine may stay silent before it is considered stuck.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Extra time the engine gets after its `movetime` before it is considered stuck.
 const ANSWER_GRACE: Duration = Duration::from_secs(5);
 
@@ -46,8 +48,7 @@ pub fn default_threads() -> usize {
 /// for `think`: big enough not to lose information, small enough not to waste RAM.
 pub fn hash_for(think: Duration, threads: usize) -> usize {
     let seconds = usize::try_from(think.as_secs().max(1)).unwrap_or(usize::MAX);
-    let wanted =
-        seconds.saturating_mul(threads.max(1)).saturating_mul(HASH_MB_PER_THREAD_SECOND);
+    let wanted = seconds.saturating_mul(threads.max(1)).saturating_mul(HASH_MB_PER_THREAD_SECOND);
     wanted.next_power_of_two().clamp(MIN_HASH_MB, MAX_HASH_MB)
 }
 
@@ -104,6 +105,7 @@ pub fn find_reckless_candidates() -> Vec<PathBuf> {
     }
 
     let (platform, ext) = if cfg!(windows) { ("windows", ".exe") } else { ("linux", "") };
+
     let tiers = cpu_tiers();
     let mut names = Vec::with_capacity(tiers.len() + 1);
     for tier in tiers {
@@ -122,6 +124,7 @@ pub fn find_reckless_candidates() -> Vec<PathBuf> {
             }
         }
     }
+
     found
 }
 
@@ -129,6 +132,14 @@ pub fn find_reckless_candidates() -> Vec<PathBuf> {
 /// few pieces left). Without the folder nothing changes.
 fn syzygy_dir() -> Option<PathBuf> {
     Some(program_dir()?.join("syzygy")).filter(|dir| dir.is_dir())
+}
+
+struct RawSearchOutput {
+    best: String,
+    depth: u32,
+    score: i32,
+    nodes: u64,
+    last_pv_line: String,
 }
 
 pub struct UciEngine {
@@ -285,36 +296,17 @@ impl UciEngine {
         }
     }
 
-    /// Searches `pos` for `think` (or until `stop` becomes true) and returns the result.
-    /// On error the engine is in an unknown state and must be dropped.
-    pub fn search(
+    fn collect_search_output(
         &mut self,
-        pos: &Chess,
-        think: Duration,
+        mut deadline: Instant,
         stop: &AtomicBool,
-    ) -> Result<SearchResult, String> {
-        // Reckless aborts on positions without legal moves, so never send those. A forced
-        // move needs no thinking either.
-        if let Some(result) = SearchResult::trivial(pos) {
-            return Ok(result);
-        }
-
-        self.set_hash(hash_for(think, self.threads))?;
-
-        let start = Instant::now();
-        while self.lines.try_recv().is_ok() {} // forget anything left over
-
-        let fen = Fen::from_position(pos, EnPassantMode::Legal);
-        self.send_fmt(format_args!("position fen {fen}"))?;
-        self.send_fmt(format_args!("go movetime {}", think.as_millis().max(1)))?;
-
-        let mut deadline = start + think + ANSWER_GRACE;
+    ) -> Result<RawSearchOutput, String> {
         let mut stop_sent = false;
         let mut depth = 0;
         let mut score = 0;
         let mut nodes = 0;
         // Keep the last `info` line that contained a PV by moving the owned String
-        // rather than allocating a new Vec<String> on every intermediate depth.
+        // rather than allocating a new Vec on every intermediate depth.
         let mut last_pv_line = String::new();
 
         let best = loop {
@@ -327,7 +319,6 @@ impl UciEngine {
             if now >= deadline {
                 return Err("the engine did not answer in time".to_owned());
             }
-
             let wait = (deadline - now).min(Duration::from_millis(10));
             match self.lines.recv_timeout(wait) {
                 Ok(line) => {
@@ -353,8 +344,36 @@ impl UciEngine {
             }
         };
 
+        Ok(RawSearchOutput { best, depth, score, nodes, last_pv_line })
+    }
+
+    /// Searches `pos` for `think` (or until `stop` becomes true) and returns the result.
+    /// On error the engine is in an unknown state and must be dropped.
+    pub fn search(
+        &mut self,
+        pos: &Chess,
+        think: Duration,
+        stop: &AtomicBool,
+    ) -> Result<SearchResult, String> {
+        // Reckless aborts on positions without legal moves, so never send those. A forced
+        // move needs no thinking either.
+        if let Some(result) = SearchResult::trivial(pos) {
+            return Ok(result);
+        }
+
+        self.set_hash(hash_for(think, self.threads))?;
+
+        let start = Instant::now();
+        while self.lines.try_recv().is_ok() {} // forget anything left over
+
+        let fen = Fen::from_position(pos, EnPassantMode::Legal);
+        self.send_fmt(format_args!("position fen {fen}"))?;
+        self.send_fmt(format_args!("go movetime {}", think.as_millis().max(1)))?;
+
+        let raw = self.collect_search_output(start + think + ANSWER_GRACE, stop)?;
         self.last_used = Instant::now();
 
+        let best = raw.best;
         let best_move = if best == "0000" || best == "(none)" {
             None
         } else {
@@ -369,11 +388,15 @@ impl UciEngine {
 
         // Follow the principal variation from the final PV line as far as it stays legal.
         let mut pv = Vec::new();
-        if let Some(info) = parse_info(&last_pv_line) {
+        if let Some(info) = parse_info(&raw.last_pv_line) {
             let mut line_pos = pos.clone();
             for text in info.pv {
-                let Ok(uci) = text.parse::<UciMove>() else { break };
-                let Ok(m) = uci.to_move(&line_pos) else { break };
+                let Ok(uci) = text.parse::<UciMove>() else {
+                    break;
+                };
+                let Ok(m) = uci.to_move(&line_pos) else {
+                    break;
+                };
                 line_pos.play_unchecked(m);
                 pv.push(m);
             }
@@ -382,7 +405,14 @@ impl UciEngine {
             pv.extend(best_move);
         }
 
-        Ok(SearchResult { best_move, score, depth, nodes, elapsed: start.elapsed(), pv })
+        Ok(SearchResult {
+            best_move,
+            score: raw.score,
+            depth: raw.depth,
+            nodes: raw.nodes,
+            elapsed: start.elapsed(),
+            pv,
+        })
     }
 }
 
@@ -445,19 +475,12 @@ fn parse_info(line: &str) -> Option<InfoLine<'_>> {
 
 /// UCI `score mate N` (moves) to the score encoding of the built-in engine
 /// (`MATE - plies`).
-fn mate_to_score(moves: i32) -> i32 {
-    let plies = 2 * moves.abs() - i32::from(moves > 0);
+const fn mate_to_score(moves: i32) -> i32 {
+    let plies = 2 * moves.abs() - (moves > 0) as i32;
     if moves > 0 { MATE - plies } else { -(MATE - plies) }
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    reason = "tests are expected to panic on failure"
-)]
 mod tests {
     use super::*;
     use crate::engine::position;
