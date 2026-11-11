@@ -1,5 +1,6 @@
 use egui::emath::Numeric as _;
 use egui::{Align2, Color32, FontId, Galley, Pos2, Rect, Sense, Vec2};
+use shakmaty::fen::Fen;
 use shakmaty::san::SanPlus;
 use shakmaty::{
     Bitboard, Board, CastlingMode, Chess, Color, File, Move, MoveList, Piece, Position, Rank, Role,
@@ -12,7 +13,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::engine::{ChessEngine, DEFAULT_TT_MB, SearchResult, Tt, default_thread_count};
+use crate::engine::{
+    ChessEngine, Progress, ProgressCallback, Score, SearchOptions, SearchResult, Tt,
+    logical_threads, tt_mb_for,
+};
 use crate::uci_engine::{self, UciEngine};
 
 pub struct EngineResult {
@@ -25,6 +29,16 @@ pub struct EngineResult {
     engine_name: String,
     /// Explains why the built-in engine had to step in for Reckless, if it did.
     note: Option<String>,
+}
+
+/// What the search thread sends to the UI.
+enum EngineMessage {
+    /// What the engine has found so far, to show while it is still thinking.
+    Progress {
+        search_id: u64,
+        text: String,
+    },
+    Done(Box<EngineResult>),
 }
 
 /// Which engine calculates the moves.
@@ -40,13 +54,26 @@ struct Engines {
     candidates: Vec<PathBuf>,
     /// The Reckless process, kept alive between searches (`None`: not started or released).
     reckless: Mutex<Option<UciEngine>>,
-    /// Transposition table of the built-in engine.
-    tt: Arc<Tt>,
+    /// Transposition table of the built-in engine and its size in MiB. It is replaced by an
+    /// empty one for a new game and when the thinking time (so the right size) changes.
+    table: Mutex<(usize, Arc<Tt>)>,
+    /// Set when a new game starts: the next search tells the engines to forget the old one.
+    new_game: AtomicBool,
 }
 
 impl Engines {
     fn new(candidates: Vec<PathBuf>, tt_mb: usize) -> Self {
-        Self { candidates, reckless: Mutex::new(None), tt: Arc::new(Tt::new(tt_mb)) }
+        Self {
+            candidates,
+            reckless: Mutex::new(None),
+            table: Mutex::new((tt_mb, Arc::new(Tt::new(tt_mb)))),
+            new_game: AtomicBool::new(false),
+        }
+    }
+
+    /// The next search starts a new game: nothing learned in the old one is kept.
+    fn request_new_game(&self) {
+        self.new_game.store(true, Ordering::Relaxed);
     }
 
     /// Runs one search with the selected engine and returns the result, the name of the
@@ -57,18 +84,29 @@ impl Engines {
         &self,
         kind: EngineKind,
         pos: &Chess,
-        think: Duration,
+        options: SearchOptions,
         stop: &AtomicBool,
+        progress: Option<ProgressCallback<'_>>,
     ) -> (SearchResult, String, Option<String>) {
+        let new_game = self.new_game.swap(false, Ordering::Relaxed);
+        let wanted_mb = tt_mb_for(options.think, options.threads);
+        let mut table = self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if new_game || table.0 != wanted_mb {
+            *table = (wanted_mb, Arc::new(Tt::new(wanted_mb)));
+        }
+        let tt = Arc::clone(&table.1);
+        drop(table);
+
         let mut failure = None;
         if kind == EngineKind::Reckless && !self.candidates.is_empty() {
-            match self.search_reckless(pos, think, stop) {
+            match self.search_reckless(pos, options, stop, progress, new_game) {
                 Ok((result, name)) => return (result, name, None),
                 Err(err) => failure = Some(err),
             }
         }
-        let result = ChessEngine::with_options(think, Arc::clone(&self.tt), default_thread_count())
-            .search(pos, stop);
+        let result = ChessEngine::with_options(options.think, tt, options.threads)
+            .with_multi_pv(options.lines)
+            .search_with_progress(pos, stop, progress);
         let note =
             failure.map(|f| format!("Reckless was not available ({f}); used the built-in engine."));
         (result, "Built-in engine".to_owned(), note)
@@ -77,20 +115,24 @@ impl Engines {
     fn search_reckless(
         &self,
         pos: &Chess,
-        think: Duration,
+        options: SearchOptions,
         stop: &AtomicBool,
+        progress: Option<ProgressCallback<'_>>,
+        new_game: bool,
     ) -> Result<(SearchResult, String), String> {
         let mut slot = self.reckless.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut error = String::new();
         if slot.is_none() {
             *slot = self.candidates.iter().find_map(|path| {
-                UciEngine::start(path, uci_engine::default_threads()).map_err(|e| error = e).ok()
+                UciEngine::start(path, options.threads).map_err(|e| error = e).ok()
             });
         }
         let Some(engine) = slot.as_mut() else {
             return Err(error);
         };
-        match engine.search(pos, think, stop) {
+        let outcome = if new_game { engine.new_game() } else { Ok(()) }
+            .and_then(|()| engine.search(pos, options, stop, progress));
+        match outcome {
             Ok(result) => Ok((result, engine.name().to_owned())),
             Err(err) => {
                 *slot = None; // dropping the engine kills the process
@@ -132,6 +174,15 @@ fn validate_kings(board: &Board) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// An evaluation as the user reads it: "+0.35", "mate in 3" or "mated in 2".
+fn format_score(score: Score) -> String {
+    match score {
+        Score::Mate(n) if n > 0 => format!("mate in {n}"),
+        Score::Mate(n) => format!("mated in {}", -n),
+        Score::Cp(cp) => format!("{:+.2}", f64::from(cp) / 100.0),
+    }
 }
 
 /// Checks whether placing a piece from the palette stays within the manual placement limits.
@@ -197,10 +248,20 @@ const SETTINGS_DIALOG_WIDTH: f32 = 400.0;
 struct Settings {
     think_time_secs: u64,
     auto_move: bool,
+    /// Draw an arrow for the calculated move.
+    show_arrow: bool,
     engine_color: Color,
     engine_kind: EngineKind,
     board_scale_pct: u16,
+    /// How many lines (best moves) the engine looks for.
+    lines: u8,
+    /// How many threads the engines search with.
+    threads: usize,
 }
+
+/// Lines (best moves) the engine can be asked for, and how many it gives by default.
+const MAX_LINES: u8 = 3;
+const DEFAULT_LINES: u8 = 1;
 
 /// The external engine process is shut down after this long without a search, which
 /// gives back the memory of its network and hash table. It restarts on the next search.
@@ -227,6 +288,53 @@ fn square_at_pos(board_rect: Rect, square_size: f32, flipped: bool, pos: Pos2) -
     let col = u8::from_f64(f64::from(((pos.x - board_rect.min.x) / square_size).floor())).min(7);
     let row = u8::from_f64(f64::from(((pos.y - board_rect.min.y) / square_size).floor())).min(7);
     Some(square_at(row, col, flipped))
+}
+
+/// Row and column, counted from the top left of the board, where `sq` is shown. The reverse of
+/// `square_at`.
+#[inline]
+const fn cell_of(sq: Square, flipped: bool) -> (u8, u8) {
+    let (rank, file) = (sq.rank() as u8, sq.file() as u8);
+    if flipped { (rank, 7 - file) } else { (7 - rank, file) }
+}
+
+/// Colour of the arrow of the calculated move (orange).
+fn move_arrow_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(235, 120, 20, 200)
+}
+
+/// Colour of the arrow of the rook when the calculated move is a castling (magenta, so it
+/// stands out from the orange arrow of the king).
+fn castle_rook_arrow_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(200, 40, 160, 215)
+}
+
+/// Colour of the two squares of the rook (where it stands and where it lands) when the
+/// calculated move is a castling (teal, clearly different from the khaki of the king).
+fn castle_rook_square_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(40, 130, 140, 190)
+}
+
+/// Paints an arrow from `from` to `to` (centres of squares), pointing at the destination.
+fn paint_arrow(painter: &egui::Painter, from: Pos2, to: Pos2, square_size: f32, color: Color32) {
+    let direction = to - from;
+    let length = direction.length();
+    if length < 1.0 {
+        return;
+    }
+    let unit = direction / length;
+    let head_length = square_size * 0.38;
+    let head_half_width = square_size * 0.22;
+    let start = from + unit * (square_size * 0.18);
+    let neck = to - unit * (head_length * 0.85);
+    painter.line_segment([start, neck], egui::Stroke::new(square_size * 0.13, color));
+    let side = Vec2::new(-unit.y, unit.x) * head_half_width;
+    let base = to - unit * head_length;
+    painter.add(egui::Shape::convex_polygon(
+        vec![to, base + side, base - side],
+        color,
+        egui::Stroke::NONE,
+    ));
 }
 
 #[inline]
@@ -270,8 +378,12 @@ struct BoardSquarePaint<'a> {
     coord_font: &'a FontId,
     role_galleys: &'a [Arc<Galley>; 6],
     last_move_bb: Bitboard,
+    /// Both squares of the rook when the calculated move is a castling.
+    castle_rook_bb: Bitboard,
     legal_dests: Bitboard,
     legal_hint_color: Color32,
+    /// Square of the piece that is being dragged: the piece is drawn at the pointer instead.
+    drag_source: Option<Square>,
 }
 
 #[derive(Default)]
@@ -286,6 +398,28 @@ struct BoardOrientation {
     flipped: bool,
 }
 
+/// Everything the user can change by hand, to go back to it with Undo / Redo.
+#[derive(Clone)]
+struct Snapshot {
+    board: Board,
+    turn: Color,
+    castling: Bitboard,
+    ep_square: Option<Square>,
+    last_move: Option<(Square, Square)>,
+    last_castle_rook: Option<(Square, Square)>,
+    mirrored: bool,
+}
+
+/// How many steps Undo can go back.
+const MAX_UNDO_STEPS: usize = 200;
+
+/// State of the "Position (FEN)" dialog.
+struct FenDialog {
+    text: String,
+    /// Why the text could not be loaded.
+    error: Option<String>,
+}
+
 pub struct RustChessMoveApp {
     // Game & Board State
     board: Board,
@@ -294,6 +428,9 @@ pub struct RustChessMoveApp {
     /// gets the yellow highlight: moves made by hand never set it, and any change made
     /// to the board by the user clears it.
     last_move: Option<(Square, Square)>,
+    /// When the move the ENGINE played or suggests is a castling: the square the rook leaves
+    /// and the square it lands on. It is cleared together with `last_move`.
+    last_castle_rook: Option<(Square, Square)>,
     /// Rook squares (corners) of the castling rights the user (or the game so far) still
     /// has. A right is only effective while the king and the rook stand on their original
     /// squares.
@@ -309,8 +446,12 @@ pub struct RustChessMoveApp {
     selection_cache: Option<(Square, MoveList, Bitboard)>,
     dragged_piece: Option<(Piece, Option<Square>)>, // (piece, source_square: None if from palette)
     dragged_pos: Option<Pos2>,
-    /// Castling rights as they were when the current drag from the board started.
-    drag_castling: Bitboard,
+    /// States to go back to with Undo (the last one is the most recent), and the ones that
+    /// Undo has left behind, for Redo.
+    undo_stack: Vec<Snapshot>,
+    redo_stack: Vec<Snapshot>,
+    /// The "Position (FEN)" dialog, while it is open.
+    fen_dialog: Option<FenDialog>,
     /// Zoom of the board and of the piece palettes, in percent (100 = `BASE_BOARD_SIZE`).
     board_scale_pct: u16,
     /// The "Options & Controls" dialog: `Some(edited copy)` while it is open.
@@ -318,7 +459,13 @@ pub struct RustChessMoveApp {
 
     // Engine settings
     think_time_secs: u64,
+    /// How many lines (best moves) the engine looks for (1 to `MAX_LINES`).
+    lines: u8,
+    /// How many threads the engines search with (1 to every logical processor).
+    threads: usize,
     auto_move: bool,
+    /// Draw an arrow on the board for the calculated move.
+    show_arrow: bool,
     engine_color: Color, // Color::Black or Color::White
     /// When the running search started (`None`: no search is running).
     calculating_since: Option<Instant>,
@@ -333,13 +480,16 @@ pub struct RustChessMoveApp {
     // Async engine search
     search_id: u64,
     stop_flag: Arc<AtomicBool>,
-    tx: Sender<EngineResult>,
-    rx: Receiver<EngineResult>,
+    tx: Sender<EngineMessage>,
+    rx: Receiver<EngineMessage>,
 }
 
 impl RustChessMoveApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        Self::with_engines(Engines::new(uci_engine::find_reckless_candidates(), DEFAULT_TT_MB))
+        Self::with_engines(Engines::new(
+            uci_engine::find_reckless_candidates(),
+            tt_mb_for(Duration::from_secs(DEFAULT_THINK_TIME_SECS), logical_threads()),
+        ))
     }
 
     fn with_engines(engines: Engines) -> Self {
@@ -351,6 +501,7 @@ impl RustChessMoveApp {
             board: Board::default(),
             turn: Color::White,
             last_move: None,
+            last_castle_rook: None,
             castling: Bitboard::CORNERS,
             ep_square: None,
             orientation: BoardOrientation::default(),
@@ -358,11 +509,16 @@ impl RustChessMoveApp {
             selection_cache: None,
             dragged_piece: None,
             dragged_pos: None,
-            drag_castling: Bitboard::EMPTY,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            fen_dialog: None,
             board_scale_pct: DEFAULT_BOARD_SCALE_PCT,
             settings_dialog: None,
             think_time_secs: DEFAULT_THINK_TIME_SECS,
+            lines: DEFAULT_LINES,
+            threads: logical_threads(),
             auto_move: true,
+            show_arrow: true,
             engine_color: Color::Black, // Default: engine plays Black
             calculating_since: None,
             status_message: "RustChessMove ready. Move pieces or click 'Calculate next move'."
@@ -385,6 +541,7 @@ impl RustChessMoveApp {
     fn board_changed(&mut self) {
         self.ep_square = None;
         self.last_move = None; // an engine highlight no longer matches the position
+        self.last_castle_rook = None;
         self.selection_cache = None;
         self.orientation.dirty = true;
         if self.is_calculating() {
@@ -397,6 +554,107 @@ impl RustChessMoveApp {
         self.stop_flag.store(true, Ordering::Relaxed);
         self.search_id += 1; // anything still in flight is now stale
         self.calculating_since = None;
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            board: self.board.clone(),
+            turn: self.turn,
+            castling: self.castling,
+            ep_square: self.ep_square,
+            last_move: self.last_move,
+            last_castle_rook: self.last_castle_rook,
+            mirrored: self.orientation.mirrored,
+        }
+    }
+
+    /// Remembers `before` as a state Undo can return to. A new change ends the Redo history.
+    fn push_undo(&mut self, before: Snapshot) {
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(before);
+        self.redo_stack.clear();
+    }
+
+    /// Call before every change the user makes to the position.
+    fn record_undo(&mut self) {
+        let before = self.snapshot();
+        self.push_undo(before);
+    }
+
+    fn restore(&mut self, state: Snapshot) {
+        if self.is_calculating() {
+            self.cancel_search();
+        }
+        self.board = state.board;
+        self.turn = state.turn;
+        self.castling = state.castling;
+        self.ep_square = state.ep_square;
+        self.last_move = state.last_move;
+        self.last_castle_rook = state.last_castle_rook;
+        self.orientation.mirrored = state.mirrored;
+        self.orientation.dirty = false;
+        self.selected_square = None;
+        self.selection_cache = None;
+    }
+
+    fn undo(&mut self) {
+        let Some(previous) = self.undo_stack.pop() else {
+            "Nothing to undo.".clone_into(&mut self.status_message);
+            return;
+        };
+        self.redo_stack.push(self.snapshot());
+        self.restore(previous);
+        "Undone.".clone_into(&mut self.status_message);
+    }
+
+    fn redo(&mut self) {
+        let Some(next) = self.redo_stack.pop() else {
+            "Nothing to redo.".clone_into(&mut self.status_message);
+            return;
+        };
+        self.undo_stack.push(self.snapshot());
+        self.restore(next);
+        "Redone.".clone_into(&mut self.status_message);
+    }
+
+    /// FEN of the position on the board, with the side to move (as a normal chess position:
+    /// a mirrored board has its colors swapped).
+    fn current_fen(&self) -> String {
+        let (board, turn) = self.swap_if_mirrored(self.board.clone(), self.turn);
+        let mut setup = Setup::empty();
+        setup.board = board;
+        setup.turn = turn;
+        setup.castling_rights = self.effective_castling_rights();
+        setup.ep_square = self.ep_square;
+        Fen::try_from_setup(setup).map(|fen| fen.to_string()).unwrap_or_default()
+    }
+
+    /// Puts the position described by `text` (a FEN) on the board.
+    fn load_fen(&mut self, text: &str) -> Result<(), String> {
+        let fen: Fen = text.trim().parse().map_err(|e| format!("Not a valid FEN: {e}"))?;
+        let setup = Setup::from(fen);
+        validate_kings(&setup.board)?;
+
+        self.record_undo();
+        if self.is_calculating() {
+            self.cancel_search();
+        }
+        self.board = setup.board;
+        self.turn = setup.turn;
+        self.castling = setup.castling_rights;
+        self.ep_square = setup.ep_square;
+        self.last_move = None;
+        self.last_castle_rook = None;
+        self.selected_square = None;
+        self.selection_cache = None;
+        // A FEN always describes a normal position (White moves up the board), so the
+        // orientation is not guessed from where the pieces stand.
+        self.orientation.mirrored = false;
+        self.orientation.dirty = false;
+        "Position loaded from FEN.".clone_into(&mut self.status_message);
+        Ok(())
     }
 
     /// Lifts the piece off `sq` (if any) and ends the castling rights tied to the square.
@@ -625,7 +883,9 @@ impl RustChessMoveApp {
         self.search_id += 1;
         self.stop_flag = Arc::new(AtomicBool::new(false));
         let search_id = self.search_id;
-        let think_time = Duration::from_secs(self.think_time_secs);
+        let options = SearchOptions::new(Duration::from_secs(self.think_time_secs))
+            .with_lines(usize::from(self.lines))
+            .with_threads(self.threads);
         let engines = Arc::clone(&self.engines);
         let stop = Arc::clone(&self.stop_flag);
         let tx = self.tx.clone();
@@ -633,9 +893,24 @@ impl RustChessMoveApp {
         let kind = self.engine_kind;
 
         let spawned = std::thread::Builder::new().name("engine-search".into()).spawn(move || {
-            let (result, engine_name, note) = engines.search(kind, &chess_pos, think_time, &stop);
-            let _ =
-                tx.send(EngineResult { search_id, position: chess_pos, result, engine_name, note });
+            // Every completed depth is shown in the status box while the engine still thinks.
+            let on_progress = {
+                let (position, tx, ctx) = (chess_pos.clone(), tx.clone(), ctx.clone());
+                move |progress: &Progress| {
+                    let text = format!(
+                        "depth {}, eval {}: {}",
+                        progress.depth,
+                        format_score(progress.score),
+                        Self::format_pv(&position, &progress.pv)
+                    );
+                    let _ = tx.send(EngineMessage::Progress { search_id, text });
+                    ctx.request_repaint();
+                }
+            };
+            let (result, engine_name, note) =
+                engines.search(kind, &chess_pos, options, &stop, Some(&on_progress));
+            let done = EngineResult { search_id, position: chess_pos, result, engine_name, note };
+            let _ = tx.send(EngineMessage::Done(Box::new(done)));
             // Wake the UI up so the result shows immediately, even without mouse movement.
             ctx.request_repaint();
         });
@@ -654,6 +929,7 @@ impl RustChessMoveApp {
 
     /// Updates board state from an already validated move `m` and its resulting `next_pos`.
     fn commit_played_move(&mut self, m: Move, next_pos: &Chess) {
+        self.record_undo();
         let squares = match m {
             Move::Castle { king, rook } => [king, rook],
             _ => [m.from().unwrap_or(Square::A1), m.to()],
@@ -695,6 +971,18 @@ impl RustChessMoveApp {
         }
     }
 
+    /// For a castling move: the square the rook leaves and the square it lands on (the
+    /// d- or f-file, next to the king). `None` for every other move.
+    fn castle_rook_squares(m: Move) -> Option<(Square, Square)> {
+        match m {
+            Move::Castle { king, rook } => {
+                let file = if rook > king { File::F } else { File::D };
+                Some((rook, Square::from_coords(file, king.rank())))
+            }
+            _ => None,
+        }
+    }
+
     /// Picks the legal move from `from` to `to`; promotions default to a queen. Castling is
     /// picked by the square the king lands on.
     fn find_legal_move(legal_moves: &MoveList, from: Square, to: Square) -> Option<Move> {
@@ -706,11 +994,7 @@ impl RustChessMoveApp {
     }
 
     fn describe_result(result: &SearchResult) -> String {
-        let eval = match result.mate_in() {
-            Some(n) if n > 0 => format!("mate in {n}"),
-            Some(n) => format!("mated in {}", -n),
-            None => format!("{:+.2}", f64::from(result.score) / 100.0),
-        };
+        let eval = format_score(result.score);
         let nodes = if result.nodes >= 1_000_000 {
             let tenths = (result.nodes + 50_000) / 100_000;
             format!("{}.{}M nodes", tenths / 10, tenths % 10)
@@ -752,14 +1036,25 @@ impl RustChessMoveApp {
 
         let san = SanPlus::from_move(res.position.clone(), m);
         let stats = format!("{}, {}", res.engine_name, Self::describe_result(&res.result));
-        let line = Self::format_pv(&res.position, &res.result.pv);
+        let mut line = Self::format_pv(&res.position, &res.result.pv);
+        for (i, other) in res.result.alternatives.iter().enumerate() {
+            let _ = write!(
+                line,
+                "\nAlternative {} ({}): {}",
+                i + 2,
+                format_score(other.score),
+                Self::format_pv(&res.position, &other.pv)
+            );
+        }
         let note = res.note.as_deref().map(|n| format!("\n{n}")).unwrap_or_default();
 
         // Either play the move on the board or only suggest it; in both cases highlight it.
         if self.auto_move {
             self.apply_move(m);
         }
-        self.last_move = Some((m.from().unwrap_or(Square::A1), m.to()));
+        self.last_move = Some((m.from().unwrap_or(Square::A1), Self::move_target(m)));
+        // A castling also moves the rook: it gets its own colours (square and arrow).
+        self.last_castle_rook = Self::castle_rook_squares(m);
         self.status_message = if self.auto_move {
             format!("Engine calculated & played: {san} ({stats})\nLine: {line}{note}")
         } else {
@@ -1010,8 +1305,8 @@ impl RustChessMoveApp {
             && let Some(clicked_sq) = hovered_square
             && let Some(piece) = self.board.piece_at(clicked_sq)
         {
-            self.drag_castling = self.castling;
-            self.take_piece(clicked_sq);
+            // The piece stays where it is (it is only not drawn there) until it is dropped on
+            // another square: lifting a piece and putting it back changes nothing.
             self.dragged_piece = Some((piece, Some(clicked_sq)));
             self.selected_square = None;
             self.selection_cache = None;
@@ -1041,25 +1336,24 @@ impl RustChessMoveApp {
         self.board.piece_at(sq).is_some_and(|p| p.role == Role::King)
     }
 
-    /// Puts a dragged piece back on the square it was lifted from, with the castling rights
-    /// it had before the drag.
-    fn put_back(&mut self, piece: Piece, from: Square) {
-        self.board.set_piece_at(from, piece);
-        self.castling = self.drag_castling;
-        self.selection_cache = None;
-        self.orientation.dirty = true;
-    }
-
     /// Handles a piece released after a drag. `src` is the square it was lifted from, or
     /// `None` when it comes from a palette; `target` is the square under the pointer.
-    /// A king is never removed (dropped off the board) and never replaced: the dragged
-    /// piece goes back to where it came from.
+    /// A king is never removed (dropped off the board) and never replaced: it stays where
+    /// it came from. So does any piece dropped on the square it came from: nothing changes.
     fn drop_piece(&mut self, piece: Piece, src: Option<Square>, target: Option<Square>) {
+        if let Some(from) = src {
+            if target == Some(from) {
+                return;
+            }
+            if self.board.piece_at(from) != Some(piece) {
+                "The board changed while the piece was being dragged: nothing was moved."
+                    .clone_into(&mut self.status_message);
+                return;
+            }
+        }
+
         let target_is_king = target.is_some_and(|sq| self.is_king_at(sq));
         if target_is_king || (target.is_none() && piece.role == Role::King) {
-            if let Some(from) = src {
-                self.put_back(piece, from);
-            }
             "Kings can not be removed or replaced.".clone_into(&mut self.status_message);
             return;
         }
@@ -1067,22 +1361,31 @@ impl RustChessMoveApp {
         match (target, src) {
             // Palette piece dropped on the board: check palette limits
             (Some(target_sq), None) => {
+                let before = self.snapshot();
                 if self.try_promote_from_palette(target_sq, piece) {
                     // Pawn on its last rank replaced, nothing else to do
+                    self.push_undo(before);
                 } else if let Err(err) = can_place_from_palette(&self.board, piece) {
                     self.status_message = format!("Error: {err}");
                 } else {
+                    self.push_undo(before);
                     self.place_piece(target_sq, piece);
                     self.status_message = format!("Placed {piece:?} on {target_sq:?}");
                 }
             }
             // Freely place/reposition piece on board square
             (Some(target_sq), Some(from_sq)) => {
+                self.record_undo();
+                self.take_piece(from_sq);
                 self.place_piece(target_sq, piece);
                 self.status_message = format!("Moved {piece:?} from {from_sq:?} to {target_sq:?}");
             }
             // Released OFF-BOARD: Remove piece permanently!
-            (None, Some(_)) => self.status_message = format!("Removed {piece:?} from board."),
+            (None, Some(from_sq)) => {
+                self.record_undo();
+                self.take_piece(from_sq);
+                self.status_message = format!("Removed {piece:?} from board.");
+            }
             (None, None) => "Cancelled piece placement.".clone_into(&mut self.status_message),
         }
     }
@@ -1142,6 +1445,9 @@ impl RustChessMoveApp {
             "Kings can not be removed or replaced.".clone_into(&mut self.status_message);
             return;
         }
+        if self.board.piece_at(sq).is_some() {
+            self.record_undo();
+        }
         self.take_piece(sq);
         self.status_message = format!("Removed piece from {sq:?}");
     }
@@ -1164,6 +1470,9 @@ impl RustChessMoveApp {
 
         if ctx.last_move_bb.contains(sq) {
             ctx.painter.rect_filled(sq_rect, 0.0, highlight_move_color);
+        }
+        if ctx.castle_rook_bb.contains(sq) {
+            ctx.painter.rect_filled(sq_rect, 0.0, castle_rook_square_color());
         }
         if self.selected_square == Some(sq) {
             ctx.painter.rect_filled(sq_rect, 0.0, selected_square_color);
@@ -1194,7 +1503,7 @@ impl RustChessMoveApp {
             );
         }
 
-        if let Some(piece) = self.board.piece_at(sq) {
+        if let Some(piece) = self.board.piece_at(sq).filter(|_| ctx.drag_source != Some(sq)) {
             let galley = role_galley(ctx.role_galleys, piece.role);
             Self::draw_piece_galley(ctx.painter, sq_rect.center(), piece.color, galley);
         }
@@ -1250,6 +1559,9 @@ impl RustChessMoveApp {
         let last_move_bb = self
             .last_move
             .map_or(Bitboard::EMPTY, |(from, to)| Bitboard::from(from) | Bitboard::from(to));
+        let castle_rook_bb = self
+            .last_castle_rook
+            .map_or(Bitboard::EMPTY, |(from, to)| Bitboard::from(from) | Bitboard::from(to));
 
         let paint_ctx = BoardSquarePaint {
             painter: &painter,
@@ -1259,14 +1571,45 @@ impl RustChessMoveApp {
             coord_font: &coord_font,
             role_galleys: &role_galleys,
             last_move_bb,
+            castle_rook_bb,
             legal_dests,
             legal_hint_color,
+            drag_source: self.dragged_piece.and_then(|(_, source)| source),
         };
 
         for row in 0u8..8 {
             for col in 0u8..8 {
                 self.paint_board_square(&paint_ctx, row, col);
             }
+        }
+
+        // An arrow from the square of the calculated move to the square it lands on; for a
+        // castling, a second arrow of another colour for the rook.
+        if self.show_arrow
+            && let Some((from, to)) = self.last_move
+        {
+            let center = |sq| {
+                let (row, col) = cell_of(sq, flipped);
+                board_rect.min + Vec2::new(f32::from(col) + 0.5, f32::from(row) + 0.5) * square_size
+            };
+            let (mut king_from, mut king_to) = (center(from), center(to));
+            if let Some((rook_from, rook_to)) = self.last_castle_rook {
+                // The king and the rook move along the same row, so the two arrows are
+                // moved apart: the king's towards the edge of the board, the rook's
+                // towards the middle of it.
+                let (row, _) = cell_of(from, flipped);
+                let shift = Vec2::new(0.0, if row < 4 { 0.25 } else { -0.25 }) * square_size;
+                king_from -= shift;
+                king_to -= shift;
+                paint_arrow(
+                    &painter,
+                    center(rook_from) + shift,
+                    center(rook_to) + shift,
+                    square_size,
+                    castle_rook_arrow_color(),
+                );
+            }
+            paint_arrow(&painter, king_from, king_to, square_size, move_arrow_color());
         }
 
         // Render dragged piece at cursor position if currently dragging
@@ -1277,13 +1620,29 @@ impl RustChessMoveApp {
         }
     }
 
+    /// Whether the board already shows the starting position of a game.
+    fn is_start_position(&self) -> bool {
+        self.board == Board::default()
+            && self.turn == Color::White
+            && self.castling == Bitboard::CORNERS
+            && self.ep_square.is_none()
+            && self.last_move.is_none()
+            && self.last_castle_rook.is_none()
+            && !self.orientation.mirrored
+    }
+
     fn reset_board(&mut self) {
         if self.is_calculating() {
             self.cancel_search();
         }
+        if !self.is_start_position() {
+            self.record_undo();
+        }
+        self.engines.request_new_game();
         self.board = Board::default();
         self.turn = Color::White;
         self.last_move = None;
+        self.last_castle_rook = None;
         self.selected_square = None;
         self.selection_cache = None;
         self.castling = Bitboard::CORNERS;
@@ -1293,22 +1652,107 @@ impl RustChessMoveApp {
         "Board reset to initial position.".clone_into(&mut self.status_message);
     }
 
+    /// Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) for Undo / Redo, and Ctrl+V to load a FEN from the
+    /// clipboard. Ignored while a dialog is open or a piece is being dragged.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.settings_dialog.is_some()
+            || self.fen_dialog.is_some()
+            || self.dragged_piece.is_some()
+        {
+            return;
+        }
+        let (undo, redo, pasted) = ctx.input_mut(|input| {
+            // The most specific shortcut first: Ctrl+Shift+Z would also match Ctrl+Z.
+            let redo = input
+                .consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z)
+                || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+            let undo = !redo && input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+            let pasted = input.events.iter().find_map(|event| match event {
+                egui::Event::Paste(text) => Some(text.clone()),
+                _ => None,
+            });
+            (undo, redo, pasted)
+        });
+        if undo {
+            self.undo();
+        } else if redo {
+            self.redo();
+        } else if let Some(text) = pasted
+            && let Err(err) = self.load_fen(&text)
+        {
+            self.status_message = format!("Pasted text was not loaded: {err}");
+        }
+    }
+
+    /// The "Position (FEN)" dialog: shows the FEN of the board, and loads a pasted one.
+    fn render_fen_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.fen_dialog.take() else {
+            return;
+        };
+        let (mut load, mut close) = (false, false);
+
+        let modal = egui::Modal::new(egui::Id::unique("fen_dialog")).show(ctx, |ui| {
+            ui.set_width(SETTINGS_DIALOG_WIDTH);
+            ui.heading("Position (FEN)");
+            ui.separator();
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.text)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Paste a FEN here"),
+            );
+            if let Some(err) = &dialog.error {
+                ui.colored_label(Color32::LIGHT_RED, err);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(dialog.text.clone());
+                }
+                if ui.button("Load").on_hover_text("Put this position on the board").clicked() {
+                    load = true;
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            close = true;
+        }
+
+        if load {
+            match self.load_fen(&dialog.text) {
+                Ok(()) => close = true,
+                Err(err) => dialog.error = Some(err),
+            }
+        }
+        if !close {
+            self.fen_dialog = Some(dialog);
+        }
+    }
+
     /// The options as they are right now, to start editing them in the dialog.
     const fn current_settings(&self) -> Settings {
         Settings {
             think_time_secs: self.think_time_secs,
             auto_move: self.auto_move,
+            show_arrow: self.show_arrow,
             engine_color: self.engine_color,
             engine_kind: self.engine_kind,
             board_scale_pct: self.board_scale_pct,
+            lines: self.lines,
+            threads: self.threads,
         }
     }
 
     fn apply_settings(&mut self, s: Settings) {
         self.think_time_secs = s.think_time_secs;
         self.auto_move = s.auto_move;
+        self.show_arrow = s.show_arrow;
         self.engine_color = s.engine_color;
         self.engine_kind = s.engine_kind;
+        self.lines = s.lines.clamp(1, MAX_LINES);
+        self.threads = s.threads.clamp(1, logical_threads());
         self.board_scale_pct = s.board_scale_pct.clamp(MIN_BOARD_SCALE_PCT, MAX_BOARD_SCALE_PCT);
     }
 
@@ -1342,7 +1786,25 @@ impl RustChessMoveApp {
             });
             ui.add_space(5.0);
 
-            ui.checkbox(&mut draft.auto_move, "Move automatically");
+            ui.horizontal(|ui| {
+                ui.label("Best moves to show:");
+                ui.add(egui::Slider::new(&mut draft.lines, 1..=MAX_LINES));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Search threads:");
+                ui.add(egui::Slider::new(&mut draft.threads, 1..=logical_threads())).on_hover_text(
+                    "Both engines search with this many threads. More threads reach \
+                         deeper in the same time, and every thread also needs its own memory \
+                         (about 6 MB in Reckless). The default uses every logical processor.",
+                );
+            });
+            ui.add_space(5.0);
+
+            ui.checkbox(
+                &mut draft.auto_move,
+                "Move the piece automatically for the calculated move",
+            );
+            ui.checkbox(&mut draft.show_arrow, "Show an arrow for the calculated move");
             ui.add_space(10.0);
 
             // Engine side selector (Black or White)
@@ -1359,7 +1821,11 @@ impl RustChessMoveApp {
                 ui.add_enabled_ui(reckless_available, |ui| {
                     ui.radio_value(&mut draft.engine_kind, EngineKind::Reckless, "Reckless");
                 });
-                ui.radio_value(&mut draft.engine_kind, EngineKind::Builtin, "Built-in");
+                ui.radio_value(&mut draft.engine_kind, EngineKind::Builtin, "Built-in (shakmaty)")
+                    .on_hover_text(
+                        "Search and evaluation are written for this program; the chess rules \
+                         and move generation come from the shakmaty crate.",
+                    );
             });
             if !reckless_available {
                 ui.label(
@@ -1447,7 +1913,7 @@ impl RustChessMoveApp {
                 }
 
                 // Stop button: ends the search early and keeps the best move so far
-                if self.is_calculating() && wide_button(ui, true, "Stop", calc_width, 26.0) {
+                if self.is_calculating() && wide_button(ui, true, "Stop", calc_width, 28.0) {
                     self.stop_flag.store(true, Ordering::Relaxed);
                 }
             });
@@ -1457,8 +1923,8 @@ impl RustChessMoveApp {
             // message push the box wider than the board: so the content is a vertical
             // block and the message is told to wrap explicitly.
             ui.group(|ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height(CALCULATE_BUTTON_HEIGHT);
+                ui.set_width(90.0);
+                ui.set_min_height(90.0);
                 ui.vertical(|ui| {
                     ui.label(egui::RichText::new("Status / Info:").strong());
                     ui.add(egui::Label::new(&self.status_message).wrap());
@@ -1477,6 +1943,28 @@ impl RustChessMoveApp {
             }
             if wide_button(ui, true, "♻ Reset Board", half, 32.0) {
                 self.reset_board();
+            }
+        });
+
+        ui.add_space(4.0);
+        let third = (2.0_f32.mul_add(-spacing, row_width) / 3.0).clamp(60.0, 130.0);
+        ui.horizontal(|ui| {
+            let undo = ui.add_enabled(
+                !self.undo_stack.is_empty(),
+                egui::Button::new("Undo").min_size(Vec2::new(third, 28.0)),
+            );
+            if undo.on_hover_text("Ctrl+Z").clicked() {
+                self.undo();
+            }
+            let redo = ui.add_enabled(
+                !self.redo_stack.is_empty(),
+                egui::Button::new("Redo").min_size(Vec2::new(third, 28.0)),
+            );
+            if redo.on_hover_text("Ctrl+Y").clicked() {
+                self.redo();
+            }
+            if wide_button(ui, true, "FEN", third, 28.0) {
+                self.fen_dialog = Some(FenDialog { text: self.current_fen(), error: None });
             }
         });
     }
@@ -1498,12 +1986,20 @@ impl Drop for RustChessMoveApp {
 impl eframe::App for RustChessMoveApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Handle incoming background engine calculation results
-        let mut got_result = false;
-        while let Ok(res) = self.rx.try_recv() {
-            self.handle_engine_result(&res);
-            got_result = true;
+        let mut changed = false;
+        while let Ok(message) = self.rx.try_recv() {
+            match message {
+                EngineMessage::Done(res) => self.handle_engine_result(&res),
+                EngineMessage::Progress { search_id, text } => {
+                    if search_id == self.search_id && self.is_calculating() {
+                        self.status_message =
+                            format!("Calculating next move for {:?}...\n{text}", self.turn);
+                    }
+                }
+            }
+            changed = true;
         }
-        if got_result {
+        if changed {
             ctx.request_repaint();
         }
         self.release_idle_engine(ctx);
@@ -1511,6 +2007,7 @@ impl eframe::App for RustChessMoveApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.handle_shortcuts(&ctx);
         if self.orientation.dirty {
             self.refresh_orientation();
         }
@@ -1544,12 +2041,29 @@ impl eframe::App for RustChessMoveApp {
         });
 
         self.render_settings_dialog(&ctx);
+        self.render_fen_dialog(&ctx);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Waits for the finished search, skipping the progress reports on the way.
+    fn wait_for_result(app: &RustChessMoveApp, timeout: Duration) -> Box<EngineResult> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match app.rx.recv_timeout(left).expect("engine result") {
+                EngineMessage::Done(res) => return res,
+                EngineMessage::Progress { .. } => {}
+            }
+        }
+    }
+
+    fn position_from_fen(fen: &str) -> Chess {
+        crate::engine::position(fen)
+    }
 
     fn test_app() -> RustChessMoveApp {
         let mut app = RustChessMoveApp::with_engines(Engines::new(Vec::new(), 1));
@@ -1586,9 +2100,8 @@ mod tests {
         let mut app = test_app();
         let (white_king, black_king) = (Role::King.of(Color::White), Role::King.of(Color::Black));
 
-        // Dragged off the board: the king goes back and keeps its castling rights.
-        app.drag_castling = app.castling;
-        let king = app.take_piece(Square::E1).unwrap();
+        // Dragged off the board: the king stays and keeps its castling rights.
+        let king = app.board.piece_at(Square::E1).unwrap();
         app.drop_piece(king, Some(Square::E1), None);
         assert_eq!(app.board.piece_at(Square::E1), Some(white_king));
         assert_eq!(app.castling, Bitboard::CORNERS);
@@ -1601,16 +2114,14 @@ mod tests {
         app.drop_piece(Role::Queen.of(Color::White), None, Some(Square::E8));
         assert_eq!(app.board.piece_at(Square::E8), Some(black_king));
 
-        app.drag_castling = app.castling;
-        let rook = app.take_piece(Square::H1).unwrap();
+        let rook = app.board.piece_at(Square::H1).unwrap();
         app.drop_piece(rook, Some(Square::H1), Some(Square::E8));
         assert_eq!(app.board.piece_at(Square::H1), Some(rook));
         assert_eq!(app.board.piece_at(Square::E8), Some(black_king));
         assert_eq!(app.castling, Bitboard::CORNERS);
 
         // A king can still be moved to an empty square.
-        app.drag_castling = app.castling;
-        let king = app.take_piece(Square::E1).unwrap();
+        let king = app.board.piece_at(Square::E1).unwrap();
         app.drop_piece(king, Some(Square::E1), Some(Square::E4));
         assert_eq!(app.board.piece_at(Square::E4), Some(white_king));
         assert_eq!(app.board.piece_at(Square::E1), None);
@@ -1657,6 +2168,7 @@ mod tests {
         let app = RustChessMoveApp::with_engines(Engines::new(Vec::new(), 1));
         assert_eq!(app.think_time_secs, 1);
         assert!(app.auto_move);
+        assert!(app.show_arrow, "the arrow is on by default");
         assert_eq!(app.board_scale_pct, 100);
     }
 
@@ -1670,6 +2182,8 @@ mod tests {
         let mut draft = before;
         draft.think_time_secs = 7;
         draft.auto_move = !before.auto_move;
+        draft.show_arrow = !before.show_arrow;
+        draft.threads = 1;
         draft.engine_color = !before.engine_color;
         draft.board_scale_pct = 10_000;
         app.settings_dialog = Some(draft);
@@ -1681,6 +2195,8 @@ mod tests {
         app.apply_settings(draft);
         assert_eq!(app.think_time_secs, 7);
         assert_eq!(app.auto_move, draft.auto_move);
+        assert_eq!(app.show_arrow, draft.show_arrow);
+        assert_eq!(app.threads, 1);
         assert_eq!(app.engine_color, draft.engine_color);
         assert_eq!(app.board_scale_pct, MAX_BOARD_SCALE_PCT);
     }
@@ -1737,7 +2253,7 @@ mod tests {
             app.engine_color = Color::White;
 
             app.calculate_next_move(&egui::Context::default());
-            let res = app.rx.recv_timeout(Duration::from_secs(10)).expect("engine result");
+            let res = wait_for_result(&app, Duration::from_secs(10));
             let m = res.result.best_move.expect("a move");
             app.handle_engine_result(&res);
 
@@ -2183,7 +2699,7 @@ mod tests {
         app.think_time_secs = 1;
 
         app.calculate_next_move(&egui::Context::default());
-        let res = app.rx.recv_timeout(Duration::from_secs(10)).expect("engine result");
+        let res = wait_for_result(&app, Duration::from_secs(10));
         let m = res.result.best_move.expect("a move");
         // Black's army is at the bottom, so its first move starts on rank 1 or 2
         assert!(matches!(m.from().unwrap().rank(), Rank::First | Rank::Second));
@@ -2201,7 +2717,7 @@ mod tests {
         app.engine_color = Color::White;
 
         app.calculate_next_move(&egui::Context::default());
-        let res = app.rx.recv_timeout(Duration::from_secs(15)).expect("engine result");
+        let res = wait_for_result(&app, Duration::from_secs(15));
         assert_eq!(res.engine_name, "Built-in engine");
         assert!(res.note.is_some());
         assert!(res.result.best_move.is_some());
@@ -2224,7 +2740,7 @@ mod tests {
         // Two searches in a row reuse the same engine process.
         for _ in 0..2 {
             app.calculate_next_move(&ctx);
-            let res = app.rx.recv_timeout(Duration::from_secs(20)).expect("engine result");
+            let res = wait_for_result(&app, Duration::from_secs(20));
             assert!(res.engine_name.contains("Reckless"), "engine: {}", res.engine_name);
             assert!(res.note.is_none());
             app.handle_engine_result(&res);
@@ -2248,7 +2764,7 @@ mod tests {
         app.think_time_secs = 1;
 
         app.calculate_next_move(&egui::Context::default());
-        let res = app.rx.recv_timeout(Duration::from_secs(20)).expect("engine result");
+        let res = wait_for_result(&app, Duration::from_secs(20));
         let m = res.result.best_move.expect("a move");
         assert!(matches!(m.from().unwrap().rank(), Rank::First | Rank::Second));
     }
@@ -2263,11 +2779,12 @@ mod tests {
         let m = chess.legal_moves()[0];
         let result = SearchResult {
             best_move: Some(m),
-            score: 0,
+            score: Score::Cp(0),
             depth: 1,
             nodes: 1,
             elapsed: Duration::ZERO,
             pv: vec![m],
+            alternatives: Vec::new(),
         };
         app.handle_engine_result(&EngineResult {
             search_id: 4,
@@ -2301,9 +2818,285 @@ mod tests {
         app.calculate_next_move(&ctx);
         assert!(app.is_calculating());
 
-        let res = app.rx.recv_timeout(Duration::from_secs(10)).expect("engine result");
+        let res = wait_for_result(&app, Duration::from_secs(10));
         app.handle_engine_result(&res);
         assert!(!app.is_calculating());
         assert!(app.last_move.is_some());
+    }
+
+    #[test]
+    fn test_dropping_a_piece_on_its_own_square_changes_nothing() {
+        let mut app = test_app();
+        app.ep_square = Some(Square::E3);
+        app.last_move = Some((Square::E2, Square::E4));
+        let castling = app.castling;
+        let board = app.board.clone();
+
+        for sq in [Square::E1, Square::H1, Square::A8, Square::E8] {
+            let piece = app.board.piece_at(sq).unwrap();
+            app.drop_piece(piece, Some(sq), Some(sq));
+        }
+        assert_eq!(app.board, board);
+        assert_eq!(app.castling, castling);
+        assert_eq!(app.ep_square, Some(Square::E3));
+        assert_eq!(app.last_move, Some((Square::E2, Square::E4)));
+        assert!(app.undo_stack.is_empty(), "nothing happened, so there is nothing to undo");
+    }
+
+    #[test]
+    fn test_undo_and_redo_walk_through_the_edits() {
+        let mut app = test_app();
+        let start = app.board.clone();
+        let knight = app.board.piece_at(Square::G1).unwrap();
+
+        app.drop_piece(knight, Some(Square::G1), Some(Square::F3));
+        let after_first = app.board.clone();
+        let pawn = app.board.piece_at(Square::E7).unwrap();
+        app.drop_piece(pawn, Some(Square::E7), None);
+        assert_ne!(app.board, after_first);
+        assert_eq!(app.undo_stack.len(), 2);
+
+        app.undo();
+        assert_eq!(app.board, after_first);
+        app.undo();
+        assert_eq!(app.board, start);
+        assert_eq!(app.castling, Bitboard::CORNERS);
+        app.undo();
+        assert_eq!(app.status_message, "Nothing to undo.");
+
+        app.redo();
+        assert_eq!(app.board, after_first);
+        // A new edit ends the redo history.
+        let bishop = app.board.piece_at(Square::C8).unwrap();
+        app.drop_piece(bishop, Some(Square::C8), None);
+        assert!(app.redo_stack.is_empty());
+        app.redo();
+        assert_eq!(app.status_message, "Nothing to redo.");
+    }
+
+    #[test]
+    fn test_undo_goes_back_before_a_played_move_and_a_reset() {
+        let mut app = test_app();
+        app.click_square(Square::E2);
+        app.click_square(Square::E4);
+        assert_eq!(app.turn, Color::Black);
+        app.reset_board();
+        assert_eq!(app.board, Board::default());
+
+        app.undo();
+        assert_eq!(app.turn, Color::Black);
+        assert!(app.board.piece_at(Square::E4).is_some());
+        app.undo();
+        assert_eq!(app.turn, Color::White);
+        assert_eq!(app.board, Board::default());
+        assert_eq!(app.ep_square, None);
+    }
+
+    #[test]
+    fn test_fen_of_the_board_and_loading_one() {
+        let mut app = test_app();
+        assert_eq!(app.current_fen(), "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+
+        assert!(app.load_fen("  4k3/8/8/8/8/8/4P3/R3K2R b K - 0 1  ").is_ok());
+        assert_eq!(app.turn, Color::Black);
+        assert_eq!(app.board.occupied().count(), 5);
+        assert_eq!(app.castling, Bitboard::from(Square::H1));
+        assert_eq!(app.current_fen(), "4k3/8/8/8/8/8/4P3/R3K2R b K - 0 1");
+
+        // Loading can be undone, and a bad text changes nothing.
+        let loaded = app.board.clone();
+        assert!(app.load_fen("this is not a fen").is_err());
+        assert!(app.load_fen("8/8/8/8/8/8/8/8 w - - 0 1").is_err(), "no kings");
+        assert_eq!(app.board, loaded);
+        app.undo();
+        assert_eq!(app.board, Board::default());
+    }
+
+    #[test]
+    fn test_arrow_cells_match_the_squares_of_the_board() {
+        for flipped in [false, true] {
+            for row in 0..8 {
+                for col in 0..8 {
+                    assert_eq!(cell_of(square_at(row, col, flipped), flipped), (row, col));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_reset_board_makes_the_engines_forget_the_old_game() {
+        let mut app = test_app();
+        assert!(!app.engines.new_game.load(Ordering::Relaxed));
+        app.reset_board();
+        assert!(app.engines.new_game.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_several_lines_are_shown_for_the_engine_suggestion() {
+        let mut app = test_app();
+        app.think_time_secs = 1;
+        app.lines = 3;
+        app.engine_color = Color::White;
+        app.calculate_next_move(&egui::Context::default());
+        let res = wait_for_result(&app, Duration::from_secs(10));
+        assert_eq!(res.result.alternatives.len(), 2);
+        app.handle_engine_result(&res);
+        assert!(app.status_message.contains("Alternative 2"), "{}", app.status_message);
+        assert!(app.status_message.contains("Alternative 3"), "{}", app.status_message);
+    }
+
+    #[test]
+    fn test_castling_suggestion_points_at_the_kings_landing_square() {
+        let mut app = test_app();
+        let pos = position_from_fen("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1");
+        let castle = pos
+            .legal_moves()
+            .into_iter()
+            .find(|m| matches!(m, Move::Castle { rook, .. } if *rook == Square::H1))
+            .unwrap();
+        app.board = pos.board().clone();
+        app.last_move = None;
+        let res = EngineResult {
+            search_id: app.search_id,
+            position: pos,
+            result: SearchResult {
+                best_move: Some(castle),
+                score: Score::Cp(10),
+                depth: 1,
+                nodes: 1,
+                elapsed: Duration::ZERO,
+                pv: vec![castle],
+                alternatives: Vec::new(),
+            },
+            engine_name: "test".to_owned(),
+            note: None,
+        };
+        app.calculating_since = Some(Instant::now());
+        app.handle_engine_result(&res);
+        assert_eq!(app.last_move, Some((Square::E1, Square::G1)));
+        // the rook gets its own squares (where it stands and where it lands)
+        assert_eq!(app.last_castle_rook, Some((Square::H1, Square::F1)));
+    }
+
+    #[test]
+    fn test_castling_rook_squares_for_both_castlings_and_other_moves() {
+        let pos = position_from_fen("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1");
+        for (rook, expected) in
+            [(Square::H1, (Square::H1, Square::F1)), (Square::A1, (Square::A1, Square::D1))]
+        {
+            let castle = pos
+                .legal_moves()
+                .into_iter()
+                .find(|m| matches!(m, Move::Castle { rook: r, .. } if *r == rook))
+                .unwrap();
+            assert_eq!(RustChessMoveApp::castle_rook_squares(castle), Some(expected));
+        }
+        let normal = pos.legal_moves().into_iter().find(|m| !m.is_castle()).unwrap();
+        assert_eq!(RustChessMoveApp::castle_rook_squares(normal), None);
+    }
+
+    #[test]
+    fn test_castling_rook_colours_follow_the_calculated_move_like_the_king() {
+        let mut app = test_app();
+        let pos = position_from_fen("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1");
+        let castle = pos
+            .legal_moves()
+            .into_iter()
+            .find(|m| matches!(m, Move::Castle { rook, .. } if *rook == Square::A1))
+            .unwrap();
+        app.board = pos.board().clone();
+        let res = EngineResult {
+            search_id: app.search_id,
+            position: pos,
+            result: SearchResult {
+                best_move: Some(castle),
+                score: Score::Cp(10),
+                depth: 1,
+                nodes: 1,
+                elapsed: Duration::ZERO,
+                pv: vec![castle],
+                alternatives: Vec::new(),
+            },
+            engine_name: "test".to_owned(),
+            note: None,
+        };
+        app.calculating_since = Some(Instant::now());
+        app.handle_engine_result(&res);
+        assert_eq!(app.last_castle_rook, Some((Square::A1, Square::D1)));
+
+        // any change of the board (or Undo / a new position) removes the rook colours too
+        app.board_changed();
+        assert_eq!(app.last_castle_rook, None);
+        assert_eq!(app.last_move, None);
+    }
+
+    #[test]
+    fn test_a_loaded_fen_keeps_its_orientation_whatever_the_piece_placement() {
+        let mut app = test_app();
+        app.orientation.mirrored = true;
+        // White pieces far up the board, Black pieces far down: the guess made for hand-made
+        // boards would call this one mirrored.
+        assert!(app.load_fen("8/KPPPP3/8/8/8/8/ppppk3/8 w - - 0 1").is_ok());
+        assert!(!app.orientation.mirrored);
+        assert!(!app.orientation.dirty);
+        // The position really would fool that guess, so the test proves something.
+        app.refresh_orientation();
+        assert!(app.orientation.mirrored);
+    }
+
+    #[test]
+    fn test_resetting_a_board_that_is_already_at_the_start_leaves_nothing_to_undo() {
+        let mut app = test_app();
+        app.reset_board();
+        app.reset_board();
+        assert!(app.undo_stack.is_empty());
+
+        app.click_square(Square::E2);
+        app.click_square(Square::E4);
+        app.reset_board();
+        app.reset_board();
+        assert_eq!(app.undo_stack.len(), 2, "the move and the first reset, not the second one");
+    }
+
+    #[test]
+    fn test_the_built_in_table_is_sized_by_the_search_and_renewed_for_a_new_game() {
+        let engines = Engines::new(Vec::new(), 1);
+        let request = SearchOptions::new(Duration::from_millis(100)).with_threads(3);
+        let search = || {
+            engines.search(
+                EngineKind::Builtin,
+                &Chess::default(),
+                request,
+                &AtomicBool::new(false),
+                None,
+            );
+            let table = engines.table.lock().unwrap();
+            (table.0, Arc::clone(&table.1))
+        };
+
+        let (mb, first) = search();
+        assert_eq!(mb, tt_mb_for(request.think, request.threads));
+        // The same search keeps the table (what it learned stays useful).
+        let (_, second) = search();
+        assert!(Arc::ptr_eq(&first, &second));
+        // A new game starts with an empty one.
+        engines.request_new_game();
+        let (_, third) = search();
+        assert!(!Arc::ptr_eq(&second, &third));
+    }
+
+    #[test]
+    fn test_every_logical_thread_is_used_unless_told_otherwise() {
+        let mut app = test_app();
+        assert_eq!(app.threads, logical_threads());
+
+        // Values outside what the machine has are brought back into range.
+        let mut draft = app.current_settings();
+        draft.threads = 0;
+        app.apply_settings(draft);
+        assert_eq!(app.threads, 1);
+        draft.threads = logical_threads() + 50;
+        app.apply_settings(draft);
+        assert_eq!(app.threads, logical_threads());
     }
 }

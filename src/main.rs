@@ -59,8 +59,8 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([500.0, 790.0])
-            .with_min_inner_size([380.0, 480.0])
+            .with_inner_size([500.0, 822.0])
+            .with_min_inner_size([500.0, 822.0])
             .with_title("RustChessMove"),
         ..Default::default()
     };

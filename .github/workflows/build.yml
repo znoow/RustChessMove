@@ -35,7 +35,7 @@ jobs:
         with:
           toolchain: 1.99.1
           targets: x86_64-pc-windows-msvc
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
@@ -64,6 +64,9 @@ jobs:
             }
           }
           
+      - name: Check formatting
+        run: cargo fmt --check
+
       - name: Run Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
 

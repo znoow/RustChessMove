@@ -15,7 +15,9 @@
 //!   insufficient material
 
 use arrayvec::ArrayVec;
-use shakmaty::attacks::{bishop_attacks, knight_attacks, rook_attacks};
+use shakmaty::attacks::{
+    bishop_attacks, knight_attacks, pawn_attacks, queen_attacks, rook_attacks,
+};
 use shakmaty::zobrist::{Zobrist64, ZobristValue};
 use shakmaty::{
     Bitboard, Board, Chess, Color, EnPassantMode, Move, MoveList, Position, Role, Square,
@@ -544,21 +546,73 @@ fn evaluate_pieces_for_color(
     (color_score, phase)
 }
 
-/// Evaluation of the board from White's point of view (centipawns), without
-/// the side-to-move bonus.
-pub fn evaluate_board_white(board: &Board) -> i32 {
+/// Pawn structure of both sides as one packed score from White's point of view. It depends on
+/// the pawns alone, which is why it can be cached.
+fn pawn_structure_score(board: &Board, files: &PawnFiles, tables: &PieceSquare) -> i32 {
+    evaluate_pawns_for_color(board, Color::White, files.side(Color::White), tables)
+        - evaluate_pawns_for_color(board, Color::Black, files.side(Color::Black), tables)
+}
+
+/// Number of entries of a `PawnCache` (a power of two).
+const PAWN_CACHE_SIZE: usize = 1 << 13;
+
+#[derive(Clone, Copy, Default)]
+struct PawnEntry {
+    white_pawns: u64,
+    black_pawns: u64,
+    score: i32,
+}
+
+/// Remembers the pawn structure score of recently seen pawn placements. Most moves of a search
+/// do not touch the pawns, so the same placements come back constantly. An entry stores both
+/// pawn bitboards, so a hit is always exact. One cache per search thread (no sharing, no locks).
+struct PawnCache {
+    entries: Vec<PawnEntry>,
+}
+
+impl PawnCache {
+    fn new() -> Self {
+        Self { entries: vec![PawnEntry::default(); PAWN_CACHE_SIZE] }
+    }
+
+    fn score(&mut self, board: &Board, files: &PawnFiles, tables: &PieceSquare) -> i32 {
+        let white_pawns = files.white.own_pawns;
+        let black_pawns = files.black.own_pawns;
+        let hash = white_pawns.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ black_pawns.rotate_left(29).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        let index = usize::try_from(hash >> 40).unwrap_or(0) & (PAWN_CACHE_SIZE - 1);
+        let Some(entry) = self.entries.get_mut(index) else {
+            return pawn_structure_score(board, files, tables);
+        };
+        if entry.white_pawns != white_pawns || entry.black_pawns != black_pawns {
+            *entry = PawnEntry {
+                white_pawns,
+                black_pawns,
+                score: pawn_structure_score(board, files, tables),
+            };
+        }
+        entry.score
+    }
+}
+
+/// Evaluation of the board from White's point of view (centipawns), without the side-to-move
+/// bonus. With a cache the pawn structure is looked up instead of worked out.
+fn evaluate_board(board: &Board, cache: Option<&mut PawnCache>) -> i32 {
     let files = PawnFiles::new(board);
     // Dereference the `LazyLock` once per evaluation instead of once per colour and function.
     let tables = &*PIECE_SQ;
-    let mut score = 0;
+    let mut score = cache.map_or_else(
+        || pawn_structure_score(board, &files, tables),
+        |cache| cache.score(board, &files, tables),
+    );
     let mut phase = 0;
 
     for color in Color::ALL {
         let sign = if color == Color::White { 1 } else { -1 };
-        let side = files.side(color);
-        let (piece_score, color_phase) = evaluate_pieces_for_color(board, color, side, tables);
+        let (piece_score, color_phase) =
+            evaluate_pieces_for_color(board, color, files.side(color), tables);
         phase += color_phase;
-        score += sign * (evaluate_pawns_for_color(board, color, side, tables) + piece_score);
+        score += sign * piece_score;
     }
 
     let mg = mg_value(score);
@@ -567,11 +621,22 @@ pub fn evaluate_board_white(board: &Board) -> i32 {
     (mg * clamped_phase + eg * (TOTAL_PHASE - clamped_phase)) / TOTAL_PHASE
 }
 
-/// Evaluates position relative to side to move
-pub fn evaluate_position(pos: &Chess) -> i32 {
-    let white_score = evaluate_board_white(pos.board());
+/// Evaluation of the board from White's point of view (centipawns), without
+/// the side-to-move bonus.
+#[cfg(test)]
+pub fn evaluate_board_white(board: &Board) -> i32 {
+    evaluate_board(board, None)
+}
+
+fn relative_to_side_to_move(pos: &Chess, white_score: i32) -> i32 {
     let relative = if pos.turn() == Color::White { white_score } else { -white_score };
     relative + TEMPO_BONUS
+}
+
+/// Evaluates position relative to side to move
+#[cfg(test)]
+pub fn evaluate_position(pos: &Chess) -> i32 {
+    relative_to_side_to_move(pos, evaluate_board_white(pos.board()))
 }
 
 // ---------------------------------------------------------------------------
@@ -605,6 +670,53 @@ fn child_of(pos: &Chess, m: Move) -> Chess {
     let mut child = pos.clone();
     child.play_unchecked(m);
     child
+}
+
+/// The static evaluation, replaced by the score of the transposition table entry when that
+/// entry says the true value lies on the same side of the evaluation as its score does.
+fn refine_eval(eval: i32, entry: Option<TtEntry>, ply: usize) -> i32 {
+    let Some(entry) = entry else {
+        return eval;
+    };
+    let score = score_from_tt(entry.score, ply);
+    if score.abs() >= MATE_BOUND {
+        return eval;
+    }
+    match entry.bound {
+        BOUND_EXACT => score,
+        BOUND_LOWER if score > eval => score,
+        BOUND_UPPER if score < eval => score,
+        _ => eval,
+    }
+}
+
+/// Whether a quiet move (no capture, no promotion, no castling) gives check, worked out from the
+/// attacks alone: playing the move on a copy of the position is the expensive way to find out.
+/// `None` for the moves this does not cover.
+fn quiet_gives_check(pos: &Chess, m: Move) -> Option<bool> {
+    let Move::Normal { role, from, to, capture: None, promotion: None } = m else {
+        return None;
+    };
+    let board = pos.board();
+    let us = pos.turn();
+    let king = board.king_of(!us)?;
+    let occupied = (board.occupied() ^ Bitboard::from(from)) | Bitboard::from(to);
+    let direct = match role {
+        Role::Pawn => pawn_attacks(us, to),
+        Role::Knight => knight_attacks(to),
+        Role::Bishop => bishop_attacks(to, occupied),
+        Role::Rook => rook_attacks(to, occupied),
+        Role::Queen => queen_attacks(to, occupied),
+        Role::King => Bitboard::EMPTY,
+    };
+    if direct.contains(king) {
+        return Some(true);
+    }
+    // A discovered check: a slider that did not move now sees the king.
+    let ours = board.by_color(us) ^ Bitboard::from(from);
+    let diagonal = bishop_attacks(king, occupied) & (board.bishops() | board.queens()) & ours;
+    let straight = rook_attacks(king, occupied) & (board.rooks() | board.queens()) & ours;
+    Some((diagonal | straight).any())
 }
 
 #[inline]
@@ -860,15 +972,18 @@ fn see_ge(pos: &Chess, m: Move, threshold: i32) -> bool {
     res
 }
 
-/// A plain capture of a more valuable piece by a less valuable one is never losing; for the
-/// others the exchange is evaluated.
+/// A plain capture of a more valuable piece by a less valuable one is never losing: only the
+/// other captures need their exchange evaluated.
+const fn needs_see(m: Move) -> bool {
+    matches!(
+        m,
+        Move::Normal { role, capture: Some(victim), promotion: None, .. }
+            if mg_role_value(victim) < mg_role_value(role)
+    )
+}
+
 fn losing_capture(pos: &Chess, m: Move) -> bool {
-    match m {
-        Move::Normal { role, capture: Some(victim), promotion: None, .. } => {
-            mg_role_value(victim) < mg_role_value(role) && !see_ge(pos, m, 0)
-        }
-        _ => false,
-    }
+    needs_see(m) && !see_ge(pos, m, 0)
 }
 
 /// MVV-LVA ordering score for tactical moves (captures and promotions).
@@ -887,6 +1002,8 @@ fn tactical_gain(m: Move) -> i32 {
 }
 
 /// Moves paired with their ordering score. Lives on the stack: no allocation per node.
+/// The score is stored doubled, and its lowest bit marks a capture whose exchange has not been
+/// evaluated yet (see `MovePicker::next_verified`).
 type ScoredMoves = ArrayVec<(Move, i32), 256>;
 
 /// Hands out moves best-first. Each step is one selection-sort pass over the rest of the list,
@@ -905,27 +1022,41 @@ impl MovePicker {
 
     /// Adds moves in place (the buffer is large, so it is never moved around by value).
     fn fill(&mut self, moves: impl IntoIterator<Item = (Move, i32)>) {
-        self.moves.extend(moves);
+        self.moves.extend(moves.into_iter().map(|(m, score)| (m, score << 1)));
+    }
+
+    /// Like `fill`, with a flag per move: set when the move is a capture whose exchange still
+    /// has to be evaluated before it can be trusted.
+    fn fill_lazy(&mut self, moves: impl IntoIterator<Item = (Move, i32, bool)>) {
+        self.moves
+            .extend(moves.into_iter().map(|(m, score, lazy)| (m, (score << 1) | i32::from(lazy))));
     }
 
     const fn is_empty(&self) -> bool {
         self.moves.is_empty()
     }
-}
 
-impl Iterator for MovePicker {
-    type Item = Move;
-
+    /// The best remaining move. A move flagged as lazy is first checked with `keep`: when it
+    /// passes it keeps its score, otherwise it drops to the losing captures, and the selection
+    /// goes on. So the exchange of a capture is evaluated only if the capture comes up at all,
+    /// and the order is the same as if every capture had been evaluated up front.
     #[inline]
-    fn next(&mut self) -> Option<Move> {
-        let rest = self.moves.get_mut(self.next..)?;
-        let (offset, _) = rest
-            .iter()
-            .enumerate()
-            .reduce(|best, cur| if cur.1.1 > best.1.1 { cur } else { best })?;
-        rest.swap(0, offset);
-        self.next += 1;
-        rest.first().map(|&(m, _)| m)
+    fn next_verified(&mut self, mut keep: impl FnMut(Move) -> bool) -> Option<Move> {
+        loop {
+            let rest = self.moves.get_mut(self.next..)?;
+            let (offset, _) = rest
+                .iter()
+                .enumerate()
+                .reduce(|best, cur| if cur.1.1 >> 1 > best.1.1 >> 1 { cur } else { best })?;
+            let entry = rest.get_mut(offset)?;
+            if entry.1 & 1 == 1 {
+                entry.1 = if keep(entry.0) { entry.1 & !1 } else { SCORE_LOSING_CAPTURE << 1 };
+                continue;
+            }
+            rest.swap(0, offset);
+            self.next += 1;
+            return rest.first().map(|&(m, _)| m);
+        }
     }
 }
 
@@ -955,7 +1086,11 @@ impl<'a> StagedMoves<'a> {
         }
     }
 
-    fn next(&mut self, score: impl Fn(Move) -> i32) -> Option<Move> {
+    fn next(
+        &mut self,
+        score: impl Fn(Move) -> (i32, bool),
+        keep: impl FnMut(Move) -> bool,
+    ) -> Option<Move> {
         if self.tt_pending {
             self.tt_pending = false;
             return self.tt_index.and_then(|i| self.moves.get(i).copied());
@@ -967,58 +1102,107 @@ impl<'a> StagedMoves<'a> {
             let first = self.moves.first().copied();
             let tt_index = self.tt_index;
             let skip = usize::from(tt_index.is_some());
-            self.rest.fill(self.moves.iter().enumerate().skip(skip).map(|(i, &m)| {
+            self.rest.fill_lazy(self.moves.iter().enumerate().skip(skip).map(|(i, &m)| {
                 let m = if tt_index == Some(i) { first.unwrap_or(m) } else { m };
-                (m, score(m))
+                let (score, lazy) = score(m);
+                (m, score, lazy)
             }));
         }
-        self.rest.next()
+        self.rest.next_verified(keep)
     }
+}
+
+/// Evaluation of a position as shown to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Score {
+    /// Centipawns from the point of view of the side to move.
+    Cp(i32),
+    /// A forced mate in that many moves: positive when the side to move mates, negative when
+    /// it gets mated.
+    Mate(i32),
+}
+
+impl Score {
+    /// Converts a score of the search, where a mate at ply `p` is `MATE - p`.
+    pub const fn from_search(score: i32) -> Self {
+        if score >= MATE_BOUND {
+            Self::Mate((MATE - score + 1) / 2)
+        } else if score <= -MATE_BOUND {
+            Self::Mate(-((MATE + score + 1) / 2))
+        } else {
+            Self::Cp(score)
+        }
+    }
+
+    /// The mate distance in moves, if the score is a forced mate.
+    #[cfg(test)]
+    pub const fn mate_in(self) -> Option<i32> {
+        match self {
+            Self::Mate(moves) => Some(moves),
+            Self::Cp(_) => None,
+        }
+    }
+
+    /// One number that orders every score (a quicker mate is better than a slower one, any
+    /// mate is better than any centipawn score).
+    #[cfg(test)]
+    pub const fn rank(self) -> i32 {
+        match self {
+            Self::Cp(cp) => cp,
+            Self::Mate(moves) if moves > 0 => 100_000 - moves,
+            Self::Mate(moves) => -100_000 - moves,
+        }
+    }
+}
+
+/// One line of a search: a first move, what it is worth and the expected continuation.
+#[derive(Debug, Clone)]
+pub struct Line {
+    pub score: Score,
+    /// The line itself; the first move is the move that is being evaluated.
+    pub pv: Vec<Move>,
 }
 
 /// Result of a search.
 #[derive(Debug, Clone)]
 pub struct SearchResult {
     pub best_move: Option<Move>,
-    /// Score in centipawns from the point of view of the side to move.
-    /// Values with absolute value >= `MATE - 128` denote forced mates.
-    pub score: i32,
+    /// Evaluation of the best move from the point of view of the side to move.
+    pub score: Score,
     pub depth: u32,
     pub nodes: u64,
     pub elapsed: Duration,
     pub pv: Vec<Move>,
+    /// The next best moves, best first, when more than one line was asked for.
+    pub alternatives: Vec<Line>,
 }
 
 impl SearchResult {
-    /// Result for positions that need no search: no legal move (game over) or a single
-    /// forced move. `None` when there is a real choice to make.
-    pub fn trivial(pos: &Chess) -> Option<Self> {
-        let legal = pos.legal_moves();
-        (legal.len() <= 1).then(|| {
-            let best_move = legal.first().copied();
-            Self {
-                best_move,
-                score: 0,
-                depth: 0,
-                nodes: 0,
-                elapsed: Duration::ZERO,
-                pv: best_move.into_iter().collect(),
-            }
+    /// Result for a position with no legal move (the game is over). `None` when there is a
+    /// move to look for, even a forced one: that one still gets a real evaluation.
+    pub fn no_moves(pos: &Chess) -> Option<Self> {
+        pos.legal_moves().is_empty().then(|| Self {
+            best_move: None,
+            score: Score::Cp(0),
+            depth: 0,
+            nodes: 0,
+            elapsed: Duration::ZERO,
+            pv: Vec::new(),
+            alternatives: Vec::new(),
         })
     }
-
-    /// Mate distance in moves if the score is a forced mate
-    /// (positive: side to move mates, negative: side to move gets mated).
-    pub const fn mate_in(&self) -> Option<i32> {
-        if self.score >= MATE_BOUND {
-            Some((MATE - self.score + 1) / 2)
-        } else if self.score <= -MATE_BOUND {
-            Some(-((MATE + self.score + 1) / 2))
-        } else {
-            None
-        }
-    }
 }
+
+/// What a search has reached so far, reported each time a depth is completed.
+#[derive(Debug, Clone)]
+pub struct Progress {
+    pub depth: u32,
+    pub score: Score,
+    pub pv: Vec<Move>,
+}
+
+/// Receives the progress of a search. It is called from a search thread, so it has to be quick.
+pub type ProgressCallback<'a> = &'a (dyn Fn(&Progress) + Sync);
 
 /// Parameters of one alpha-beta node.
 #[derive(Clone, Copy)]
@@ -1046,6 +1230,9 @@ struct NodeInfo {
     is_pv: bool,
     in_check: bool,
     static_eval: i32,
+    /// The static evaluation is better than two plies ago: the side to move is getting ahead,
+    /// so its late moves are pruned and reduced a little less.
+    improving: bool,
     tt_move: u16,
 }
 
@@ -1058,6 +1245,8 @@ struct Child {
     reducible: bool,
     /// The parent is a principal variation node (see `NodeInfo::is_pv`).
     pv_parent: bool,
+    /// See `NodeInfo::improving`.
+    improving: bool,
 }
 
 struct SharedSearch<'a> {
@@ -1067,6 +1256,9 @@ struct SharedSearch<'a> {
     /// Set by the main thread when it finishes (or by anyone at the deadline): ends the helpers.
     done: AtomicBool,
     deadline: Instant,
+    /// Every thread stops after this many nodes (`u64::MAX`: no limit).
+    max_nodes: u64,
+    progress: Option<ProgressCallback<'a>>,
 }
 
 struct Searcher<'a> {
@@ -1080,6 +1272,9 @@ struct Searcher<'a> {
     /// Zobrist hashes of the positions on the current search path.
     path: Vec<u64>,
     lmr: &'static [[i32; 64]; 64],
+    pawn_cache: PawnCache,
+    /// Static evaluation of the nodes on the current path, by ply (`-INF` when in check).
+    eval_stack: Vec<i32>,
 }
 
 impl<'a> Searcher<'a> {
@@ -1093,7 +1288,15 @@ impl<'a> Searcher<'a> {
             history: vec![0; 2 * 64 * 64],
             path: Vec::with_capacity(MAX_PLY + 8),
             lmr: &LMR_TABLE,
+            pawn_cache: PawnCache::new(),
+            eval_stack: vec![-INF; MAX_PLY + 2],
         }
+    }
+
+    /// Static evaluation relative to the side to move, using this thread's pawn cache.
+    #[inline]
+    fn evaluate(&mut self, pos: &Chess) -> i32 {
+        relative_to_side_to_move(pos, evaluate_board(pos.board(), Some(&mut self.pawn_cache)))
     }
 
     /// Counts a node and, every 2048 nodes, checks the stop conditions.
@@ -1106,8 +1309,10 @@ impl<'a> Searcher<'a> {
         self.nodes += 1;
         if self.nodes.trailing_zeros() >= 11 {
             let shared = self.shared;
+            let node_limit = shared.max_nodes;
             if shared.stop.load(Ordering::Relaxed)
                 || shared.done.load(Ordering::Relaxed)
+                || self.nodes >= node_limit
                 || Instant::now() >= shared.deadline
             {
                 shared.done.store(true, Ordering::Relaxed);
@@ -1131,29 +1336,36 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    /// Ordering score of a move (higher is searched first).
+    /// Ordering score of a move (higher is searched first), and whether the score is still
+    /// provisional: a capture that might lose material is scored as if it did not, and its
+    /// exchange is evaluated only when it is about to be picked (see `MovePicker::next_verified`).
     #[inline]
-    fn score_move(&self, pos: &Chess, m: Move, tt_move: u16, ply: usize) -> i32 {
+    fn score_move(&self, pos: &Chess, m: Move, tt_move: u16, ply: usize) -> (i32, bool) {
         let code = encode_move(m);
         if code == tt_move {
-            return SCORE_TT_MOVE;
+            return (SCORE_TT_MOVE, false);
         }
         if m.is_capture() || m.is_promotion() {
-            if losing_capture(pos, m) {
-                return SCORE_LOSING_CAPTURE;
-            }
-            return score_tactical(m);
+            return (score_tactical(m), needs_see(m));
         }
         if let Some(k) = self.killers.get(ply) {
             if k[0] == code {
-                return SCORE_KILLER_1;
+                return (SCORE_KILLER_1, false);
             }
             if k[1] == code {
-                return SCORE_KILLER_2;
+                return (SCORE_KILLER_2, false);
             }
         }
         let idx = Self::history_index(pos.turn(), m);
-        self.history.get(idx).copied().unwrap_or(0)
+        (self.history.get(idx).copied().unwrap_or(0), false)
+    }
+
+    /// `score_move` with the exchange of a questionable capture already evaluated.
+    fn score_move_exact(&self, pos: &Chess, m: Move, tt_move: u16, ply: usize) -> i32 {
+        match self.score_move(pos, m, tt_move, ply) {
+            (_, true) if losing_capture(pos, m) => SCORE_LOSING_CAPTURE,
+            (score, _) => score,
+        }
     }
 
     fn has_non_pawn_material(pos: &Chess) -> bool {
@@ -1217,9 +1429,10 @@ impl<'a> Searcher<'a> {
         alpha: i32,
     ) {
         if in_check {
-            picker.fill(
-                pos.legal_moves().into_iter().map(|m| (m, self.score_move(pos, m, 0, MAX_PLY))),
-            );
+            picker.fill_lazy(pos.legal_moves().into_iter().map(|m| {
+                let (score, lazy) = self.score_move(pos, m, 0, MAX_PLY);
+                (m, score, lazy)
+            }));
             return;
         }
         // Without a pawn on its 7th rank, legal captures are all the search needs.
@@ -1235,16 +1448,32 @@ impl<'a> Searcher<'a> {
         );
     }
 
-    fn qsearch(&mut self, pos: &Chess, mut alpha: i32, beta: i32, ply: usize) -> i32 {
+    fn qsearch(&mut self, pos: &Chess, hash: u64, mut alpha: i32, beta: i32, ply: usize) -> i32 {
         if self.should_stop() {
             return 0;
         }
 
+        // Whatever depth the table entry was searched to, it is at least as good as a
+        // quiescence search, so it may cut a node that is not on the principal variation.
+        let tt_entry = self.shared.tt.probe(hash);
+        if let Some(e) = tt_entry
+            && beta - alpha == 1
+        {
+            let s = score_from_tt(e.score, ply);
+            match e.bound {
+                BOUND_EXACT => return s,
+                BOUND_LOWER if s >= beta => return s,
+                BOUND_UPPER if s <= alpha => return s,
+                _ => {}
+            }
+        }
+
+        let orig_alpha = alpha;
         let in_check = pos.is_check();
         let stand_pat = if in_check {
             -INF
         } else {
-            let eval = evaluate_position(pos);
+            let eval = self.evaluate(pos);
             if ply >= MAX_PLY - 1 || eval >= beta {
                 return eval;
             }
@@ -1261,19 +1490,22 @@ impl<'a> Searcher<'a> {
                 return -(MATE - sat_i32(ply));
             }
             if ply >= MAX_PLY - 1 {
-                return evaluate_position(pos);
+                return self.evaluate(pos);
             }
         }
 
-        // Iterate by reference: `for m in moves` would move the large `MovePicker` by value.
-        for m in &mut moves {
+        // Picked one by one: iterating `moves` by value would move the large `MovePicker`.
+        let mut best_move = 0u16;
+        while let Some(m) = moves.next_verified(|m| !losing_capture(pos, m)) {
             // Re-check delta pruning in case `alpha` was raised by a previous capture.
             if !in_check && (stand_pat + tactical_gain(m) + 200 < alpha || losing_capture(pos, m)) {
                 continue;
             }
 
             let child = child_of(pos, m);
-            let score = -self.qsearch(&child, -beta, -alpha, ply + 1);
+            let child_hash = hash_after(pos, hash, m, &child);
+            self.shared.tt.prefetch(child_hash);
+            let score = -self.qsearch(&child, child_hash, -beta, -alpha, ply + 1);
             if self.stopped {
                 return 0;
             }
@@ -1281,6 +1513,7 @@ impl<'a> Searcher<'a> {
                 best = score;
                 if score > alpha {
                     alpha = score;
+                    best_move = encode_move(m);
                     if alpha >= beta {
                         break;
                     }
@@ -1288,6 +1521,17 @@ impl<'a> Searcher<'a> {
             }
         }
 
+        // An entry searched deeper than a quiescence search is not overwritten by this one.
+        if tt_entry.is_none_or(|e| e.depth == 0) {
+            let bound = if best >= beta {
+                BOUND_LOWER
+            } else if best > orig_alpha {
+                BOUND_EXACT
+            } else {
+                BOUND_UPPER
+            };
+            self.shared.tt.store(hash, best_move, score_to_tt(best, ply), 0, bound);
+        }
         best
     }
 
@@ -1338,7 +1582,8 @@ impl<'a> Searcher<'a> {
 
         let mut reduction = 0;
         if node.depth >= 3 && how.reducible && how.searched >= 3 {
-            reduction = self.lmr_value(node.depth, how.searched) - i32::from(how.pv_parent);
+            reduction = self.lmr_value(node.depth, how.searched) - i32::from(how.pv_parent)
+                + i32::from(!how.improving);
             reduction = reduction.clamp(0, new_depth - 1);
         }
 
@@ -1353,6 +1598,12 @@ impl<'a> Searcher<'a> {
         s
     }
 
+    /// Number of quiet moves after which the later ones are pruned at shallow depth.
+    const fn late_move_limit(depth: i32, improving: bool) -> i32 {
+        let limit = 6 + 4 * depth * depth;
+        if improving { limit } else { limit * 2 / 3 }
+    }
+
     /// Late move pruning and futility pruning of quiet moves at shallow depth.
     fn prunes_quiet(node: &SearchNode, info: &NodeInfo, searched: usize, best: i32) -> bool {
         !info.is_pv
@@ -1360,7 +1611,7 @@ impl<'a> Searcher<'a> {
             && searched > 0
             && best > -MATE_BOUND
             && node.depth <= 3
-            && (sat_i32(searched) > 6 + 4 * node.depth * node.depth
+            && (sat_i32(searched) > Self::late_move_limit(node.depth, info.improving)
                 || info.static_eval + 100 + 120 * node.depth <= node.alpha)
     }
 
@@ -1389,9 +1640,17 @@ impl<'a> Searcher<'a> {
         let mut quiets: ArrayVec<Move, 32> = ArrayVec::new();
 
         let mut ordered = StagedMoves::new(moves, info.tt_move);
-        while let Some(m) = ordered.next(|m| self.score_move(pos, m, info.tt_move, node.ply)) {
+        while let Some(m) = ordered
+            .next(|m| self.score_move(pos, m, info.tt_move, node.ply), |m| !losing_capture(pos, m))
+        {
             let is_quiet = !m.is_capture() && !m.is_promotion();
             let prune_candidate = is_quiet && Self::prunes_quiet(&node, info, searched, best);
+
+            // A quiet move that is about to be pruned is not played on a copy of the position
+            // just to learn that it gives no check.
+            if prune_candidate && quiet_gives_check(pos, m) == Some(false) {
+                continue;
+            }
 
             let early_hash =
                 if prune_candidate { None } else { self.child_hash(pos, node.hash, m) };
@@ -1411,6 +1670,7 @@ impl<'a> Searcher<'a> {
                 searched,
                 reducible: is_quiet && !info.in_check && !gives_check,
                 pv_parent: info.is_pv,
+                improving: info.improving,
             };
             self.path.push(child_hash);
             let score = self.search_child_pvs(&child, node, &how);
@@ -1469,7 +1729,7 @@ impl<'a> Searcher<'a> {
         }
 
         if node.ply >= MAX_PLY - 1 {
-            return evaluate_position(pos);
+            return self.evaluate(pos);
         }
 
         let in_check = pos.is_check();
@@ -1478,15 +1738,16 @@ impl<'a> Searcher<'a> {
         }
 
         if node.depth <= 0 {
-            return self.qsearch(pos, node.alpha, node.beta, node.ply);
+            return self.qsearch(pos, node.hash, node.alpha, node.beta, node.ply);
         }
 
         if !in_check && pos.halfmoves() >= 100 {
             return 0;
         }
 
+        let tt_entry = self.shared.tt.probe(node.hash);
         let mut tt_move = 0u16;
-        if let Some(e) = self.shared.tt.probe(node.hash) {
+        if let Some(e) = tt_entry {
             tt_move = e.mv;
             if node.ply > 0 && !is_pv && e.depth >= node.depth {
                 let s = score_from_tt(e.score, node.ply);
@@ -1499,11 +1760,24 @@ impl<'a> Searcher<'a> {
             }
         }
 
-        let static_eval = if in_check { -INF } else { evaluate_position(pos) };
+        let raw_eval = if in_check { -INF } else { self.evaluate(pos) };
+        // A score from the table that points the same way is a better guess than the evaluation.
+        let static_eval =
+            if in_check { raw_eval } else { refine_eval(raw_eval, tt_entry, node.ply) };
+        let improving = !in_check
+            && node
+                .ply
+                .checked_sub(2)
+                .and_then(|ply| self.eval_stack.get(ply))
+                .is_none_or(|&earlier| earlier == -INF || raw_eval > earlier);
+        if let Some(slot) = self.eval_stack.get_mut(node.ply) {
+            *slot = raw_eval;
+        }
 
         if !is_pv && !in_check && node.beta.abs() < MATE_BOUND {
-            if node.depth <= 4 && static_eval - 90 * node.depth >= node.beta {
-                return static_eval - 90 * node.depth;
+            let margin = 90 * (node.depth - i32::from(improving));
+            if node.depth <= 4 && static_eval - margin >= node.beta {
+                return static_eval - margin;
             }
             if let Some(null_score) = self.try_null_move(pos, node, static_eval) {
                 return null_score;
@@ -1522,7 +1796,12 @@ impl<'a> Searcher<'a> {
             node.depth -= 1;
         }
 
-        self.search_moves(pos, &moves, node, &NodeInfo { is_pv, in_check, static_eval, tt_move })
+        self.search_moves(
+            pos,
+            &moves,
+            node,
+            &NodeInfo { is_pv, in_check, static_eval, improving, tt_move },
+        )
     }
 
     fn search_root_window(
@@ -1574,31 +1853,30 @@ impl<'a> Searcher<'a> {
         (window_best, iter_best, true)
     }
 
-    /// Iterative deepening at the root with aspiration windows.
-    /// Returns the best move found, its score and the last fully searched depth.
+    /// Iterative deepening at the root with aspiration windows. With several lines each depth
+    /// searches the best move, then the best of the rest, and so on, so that every line is a
+    /// different first move.
     fn iterate(
         &mut self,
         root: &Chess,
         root_hash: u64,
         max_depth: i32,
-    ) -> (Option<Move>, i32, i32) {
+        multi_pv: usize,
+    ) -> RootOutcome {
         let legal = root.legal_moves();
-        let Some(&first_legal) = legal.first() else {
-            return (None, 0, 0);
-        };
-
         let mut root_moves: Vec<(Move, i32)> =
-            legal.iter().map(|&m| (m, self.score_move(root, m, 0, MAX_PLY))).collect();
+            legal.iter().map(|&m| (m, self.score_move_exact(root, m, 0, MAX_PLY))).collect();
         root_moves.sort_by_key(|&(_, s)| -s);
+        let line_count = multi_pv.clamp(1, root_moves.len().max(1));
 
-        let mut best_move = root_moves.first().map_or(first_legal, |&(m, _)| m);
-        let mut best_score: i32 = 0;
+        // The last score of every line: the aspiration windows are centred on it.
+        let mut line_scores = vec![0_i32; line_count];
         let mut completed_depth = 0;
 
         self.path.clear();
         self.path.push(root_hash);
 
-        for depth in 1..=max_depth {
+        'deepening: for depth in 1..=max_depth {
             if self.thread_id > 0
                 && depth > 1
                 && (to_index(depth) + self.thread_id).is_multiple_of(3)
@@ -1606,55 +1884,61 @@ impl<'a> Searcher<'a> {
                 continue;
             }
 
-            let mut delta = 25;
-            let (mut alpha, mut beta) = if depth >= 5 && best_score.abs() < MATE_BOUND {
-                ((best_score - delta).max(-INF), (best_score + delta).min(INF))
-            } else {
-                (-INF, INF)
-            };
+            for line in 0..line_count {
+                let previous = line_scores.get(line).copied().unwrap_or(0);
+                let mut delta = 25;
+                let (mut alpha, mut beta) = if depth >= 5 && previous.abs() < MATE_BOUND {
+                    ((previous - delta).max(-INF), (previous + delta).min(INF))
+                } else {
+                    (-INF, INF)
+                };
 
-            let finished = loop {
-                let (window_best, iter_best, completed) =
-                    self.search_root_window(root, root_hash, &root_moves, depth, alpha, beta);
+                loop {
+                    let Some(candidates) = root_moves.get(line..) else {
+                        break 'deepening;
+                    };
+                    let (window_best, iter_best, completed) =
+                        self.search_root_window(root, root_hash, candidates, depth, alpha, beta);
 
-                if let Some((idx, score)) = iter_best
-                    && let Some(&(m, _)) = root_moves.get(idx)
-                {
-                    best_move = m;
-                    best_score = score;
-                    if idx > 0
-                        && let Some(prefix) = root_moves.get_mut(0..=idx)
-                    {
-                        prefix.rotate_right(1);
+                    if let Some((idx, score)) = iter_best {
+                        if let Some(entry) = line_scores.get_mut(line) {
+                            *entry = score;
+                        }
+                        if idx > 0
+                            && let Some(prefix) = root_moves.get_mut(line..=line + idx)
+                        {
+                            prefix.rotate_right(1);
+                        }
+                    }
+
+                    if !completed {
+                        break 'deepening;
+                    }
+
+                    if window_best <= alpha {
+                        beta = i32::midpoint(alpha, beta);
+                        alpha = (window_best - delta).max(-INF);
+                        delta *= 2;
+                    } else if window_best >= beta {
+                        beta = (window_best + delta).min(INF);
+                        delta *= 2;
+                    } else {
+                        break;
+                    }
+
+                    if delta > 500 {
+                        alpha = -INF;
+                        beta = INF;
                     }
                 }
-
-                if !completed {
-                    break false;
-                }
-
-                if window_best <= alpha {
-                    beta = i32::midpoint(alpha, beta);
-                    alpha = (window_best - delta).max(-INF);
-                    delta *= 2;
-                } else if window_best >= beta {
-                    beta = (window_best + delta).min(INF);
-                    delta *= 2;
-                } else {
-                    completed_depth = depth;
-                    break true;
-                }
-
-                if delta > 500 {
-                    alpha = -INF;
-                    beta = INF;
-                }
-            };
-
-            if !finished {
-                break;
             }
-            if best_score.abs() >= MATE_BOUND && depth >= MATE - best_score.abs() {
+
+            completed_depth = depth;
+            let best_score = line_scores.first().copied().unwrap_or(0);
+            self.report_progress(root, root_hash, root_moves.first(), best_score, depth);
+
+            if line_count == 1 && best_score.abs() >= MATE_BOUND && depth >= MATE - best_score.abs()
+            {
                 break;
             }
             if root_moves.len() == 1 && depth >= 4 {
@@ -1662,8 +1946,38 @@ impl<'a> Searcher<'a> {
             }
         }
 
-        (Some(best_move), best_score, completed_depth)
+        let lines = root_moves.iter().zip(&line_scores).map(|(&(m, _), &score)| (m, score));
+        RootOutcome { lines: lines.collect(), completed_depth }
     }
+
+    /// Tells the caller what the main thread has found after finishing a depth.
+    fn report_progress(
+        &self,
+        root: &Chess,
+        root_hash: u64,
+        best: Option<&(Move, i32)>,
+        score: i32,
+        depth: i32,
+    ) {
+        let (Some(progress), Some(&(best_move, _)), 0) =
+            (self.shared.progress, best, self.thread_id)
+        else {
+            return;
+        };
+        progress(&Progress {
+            depth: u32::try_from(depth).unwrap_or(0),
+            score: Score::from_search(score),
+            pv: extract_pv(self.shared.tt, root, best_move, root_hash),
+        });
+    }
+}
+
+/// What a search thread found at the root.
+struct RootOutcome {
+    /// The best moves with their scores, best first (one per requested line).
+    lines: Vec<(Move, i32)>,
+    /// The last depth that was searched completely.
+    completed_depth: i32,
 }
 
 // ---------------------------------------------------------------------------
@@ -1674,21 +1988,101 @@ pub struct ChessEngine {
     max_think_time: Duration,
     tt: Arc<Tt>,
     threads: usize,
+    /// Deepest iteration of iterative deepening (`MAX_DEPTH` unless limited, e.g. by the bench).
+    max_depth: i32,
+    /// Node limit of every thread (`u64::MAX`: none).
+    max_nodes: u64,
+    /// How many lines (best moves) to look for.
+    multi_pv: usize,
 }
 
 /// Stack size of every search thread.
 const SEARCH_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Default transposition table size in MiB.
-pub const DEFAULT_TT_MB: usize = 64;
+/// Smallest and largest transposition table (MiB) that `tt_mb_for` hands out.
+const MIN_TT_MB: usize = 8;
+const MAX_TT_MB: usize = 64;
 
-/// Number of search threads to use by default (leaves one core to the UI).
-pub fn default_thread_count() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .saturating_sub(1)
-        .clamp(1, 8)
+/// Transposition table size (MiB, a power of two) for a search of `think` on `threads` threads:
+/// half a MiB per thread-second, between `MIN_TT_MB` and `MAX_TT_MB`.
+///
+/// More memory does not make this engine faster. Measured with one thread on depth 17 and 18
+/// searches of 12 positions (7 to 11 million nodes each, a table shared by all of them):
+/// the node count did not move between 8 MiB and 256 MiB (130 to 137 million at depth 18), and
+/// even 1 MiB needed no more nodes; but the smaller the table, the more nodes per second (a
+/// small table stays in the CPU caches), so 8 MiB reached depth 18 in 45 s and 64 MiB in 53 s.
+/// The size still grows with the work, to stay inside the range that was measured: around 100
+/// nodes per slot (a slot is 16 bytes) was still fine.
+pub fn tt_mb_for(think: Duration, threads: usize) -> usize {
+    let seconds = usize::try_from(think.as_secs().max(1)).unwrap_or(usize::MAX);
+    let thread_seconds = seconds.saturating_mul(threads.max(1));
+    thread_seconds.div_ceil(2).next_power_of_two().clamp(MIN_TT_MB, MAX_TT_MB)
 }
+
+/// Hard limit on the threads of one search: far above any processor, it only guards against
+/// absurd values.
+const MAX_SEARCH_THREADS: usize = 256;
+
+/// Number of logical processors (hardware threads) the program may run on.
+pub fn logical_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
+/// What a search is asked to do (the same for both engines).
+#[derive(Debug, Clone, Copy)]
+pub struct SearchOptions {
+    /// How long the engine may think.
+    pub think: Duration,
+    /// How many lines (best moves) to look for.
+    pub lines: usize,
+    /// How many threads to search with.
+    pub threads: usize,
+}
+
+impl SearchOptions {
+    /// A single line on a single thread.
+    pub const fn new(think: Duration) -> Self {
+        Self { think, lines: 1, threads: 1 }
+    }
+
+    #[must_use]
+    pub const fn with_lines(mut self, lines: usize) -> Self {
+        self.lines = lines;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
+        self
+    }
+}
+
+/// Runs the calling search thread below the priority of the window's thread, so that the window
+/// keeps responding even when the search uses every logical processor.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "FFI calls to Win32, see the SAFETY comment below")]
+fn lower_thread_priority() {
+    use std::ffi::c_void;
+
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+    }
+
+    // SAFETY: `GetCurrentThread` returns a pseudo handle that is always valid for the calling
+    // thread and needs no closing; `SetThreadPriority` only reads its arguments. If it fails,
+    // the thread simply keeps its priority.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+const fn lower_thread_priority() {}
 
 impl ChessEngine {
     /// Runs one search thread to completion; thread 0 tells the others to stop when it is done.
@@ -1697,23 +2091,72 @@ impl ChessEngine {
         pos: &Chess,
         root_hash: u64,
         id: usize,
-    ) -> ((Option<Move>, i32, i32), u64) {
+        limits: (i32, usize),
+    ) -> (RootOutcome, u64) {
+        lower_thread_priority();
         let mut searcher = Searcher::new(shared, id);
-        let found = searcher.iterate(pos, root_hash, MAX_DEPTH);
+        let outcome = searcher.iterate(pos, root_hash, limits.0, limits.1);
         if id == 0 {
             shared.done.store(true, Ordering::Relaxed);
         }
-        (found, searcher.nodes)
+        (outcome, searcher.nodes)
     }
 
     pub fn with_options(max_think_time: Duration, tt: Arc<Tt>, threads: usize) -> Self {
-        Self { max_think_time, tt, threads: threads.max(1) }
+        Self {
+            max_think_time,
+            tt,
+            threads: threads.clamp(1, MAX_SEARCH_THREADS),
+            max_depth: MAX_DEPTH,
+            max_nodes: u64::MAX,
+            multi_pv: 1,
+        }
+    }
+
+    /// Limits the iterative deepening to `depth` plies (at least 1).
+    #[cfg(test)]
+    #[must_use]
+    pub const fn with_max_depth(mut self, depth: i32) -> Self {
+        self.max_depth = if depth < 1 {
+            1
+        } else if depth > MAX_DEPTH {
+            MAX_DEPTH
+        } else {
+            depth
+        };
+        self
+    }
+
+    /// Stops every thread after `nodes` nodes.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn with_max_nodes(mut self, nodes: u64) -> Self {
+        self.max_nodes = nodes;
+        self
+    }
+
+    /// Looks for the `lines` best moves instead of only the best one (at least 1).
+    #[must_use]
+    pub const fn with_multi_pv(mut self, lines: usize) -> Self {
+        self.multi_pv = if lines < 1 { 1 } else { lines };
+        self
     }
 
     /// Full search. The search ends when the time limit is reached, when
     /// `stop` becomes true, or when the result is certain.
+    #[cfg(test)]
     pub fn search(&self, pos: &Chess, stop: &AtomicBool) -> SearchResult {
-        if let Some(result) = SearchResult::trivial(pos) {
+        self.search_with_progress(pos, stop, None)
+    }
+
+    /// Like `search`, and tells `progress` what has been found after every completed depth.
+    pub fn search_with_progress(
+        &self,
+        pos: &Chess,
+        stop: &AtomicBool,
+        progress: Option<ProgressCallback<'_>>,
+    ) -> SearchResult {
+        if let Some(result) = SearchResult::no_moves(pos) {
             return result;
         }
 
@@ -1724,17 +2167,24 @@ impl ChessEngine {
             stop,
             done: AtomicBool::new(false),
             deadline: start + self.max_think_time,
+            max_nodes: self.max_nodes,
+            progress,
         };
         let root_hash = hash_position(pos);
 
         // Every search thread gets a generous stack: the recursion is up to `MAX_PLY` plies deep.
-        let ((best_move, score, depth), nodes) = std::thread::scope(|scope| {
+        // Only the main thread looks for several lines, the others just fill the table.
+        let (max_depth, multi_pv) = (self.max_depth, self.multi_pv);
+        let mut outcomes = std::thread::scope(|scope| {
             let spawn = |id: usize| {
                 let shared = &shared;
+                let limits = (max_depth, if id == 0 { multi_pv } else { 1 });
                 std::thread::Builder::new()
                     .name(format!("engine-{id}"))
                     .stack_size(SEARCH_STACK_BYTES)
-                    .spawn_scoped(scope, move || Self::run_thread(shared, pos, root_hash, id))
+                    .spawn_scoped(scope, move || {
+                        Self::run_thread(shared, pos, root_hash, id, limits)
+                    })
             };
 
             let main = spawn(0);
@@ -1747,25 +2197,50 @@ impl ChessEngine {
 
             // If the main thread could not be spawned, search on the calling thread instead.
             let main_result = main.map_or_else(
-                |_| Some(Self::run_thread(&shared, pos, root_hash, 0)),
+                |_| Some(Self::run_thread(&shared, pos, root_hash, 0, (max_depth, multi_pv))),
                 |handle| handle.join().ok(),
             );
-            let helper_nodes: u64 =
-                helpers.into_iter().filter_map(|h| h.join().ok()).map(|(_, n)| n).sum();
-            let (found, nodes) = main_result.unwrap_or_default();
-            (found, nodes + helper_nodes)
+            let mut outcomes: Vec<(RootOutcome, u64)> = main_result.into_iter().collect();
+            outcomes.extend(helpers.into_iter().filter_map(|h| h.join().ok()));
+            outcomes
         });
 
-        let best_move = best_move.or_else(|| pos.legal_moves().first().copied());
-        let pv = best_move.map(|m| extract_pv(&self.tt, pos, m, root_hash)).unwrap_or_default();
+        let nodes = outcomes.iter().map(|(_, n)| n).sum();
+        // The main thread's result stands, unless it was cut short while a helper had
+        // completed a deeper iteration (only with a single line: the helpers have no others).
+        let mut chosen = 0;
+        if multi_pv == 1 {
+            for (i, (outcome, _)) in outcomes.iter().enumerate() {
+                let deepest = outcomes.get(chosen).map_or(0, |(o, _)| o.completed_depth);
+                if outcome.completed_depth > deepest {
+                    chosen = i;
+                }
+            }
+        }
+        let outcome = if chosen < outcomes.len() {
+            outcomes.swap_remove(chosen).0
+        } else {
+            RootOutcome { lines: Vec::new(), completed_depth: 0 }
+        };
+
+        let line_of = |&(m, score): &(Move, i32)| Line {
+            score: Score::from_search(score),
+            pv: extract_pv(&self.tt, pos, m, root_hash),
+        };
+        let mut lines = outcome.lines.iter().map(line_of);
+        let best = lines.next();
+        let alternatives: Vec<Line> = lines.collect();
+        let best_move =
+            outcome.lines.first().map(|&(m, _)| m).or_else(|| pos.legal_moves().first().copied());
 
         SearchResult {
             best_move,
-            score,
-            depth: u32::try_from(depth.max(0)).unwrap_or(0),
+            score: best.as_ref().map_or(Score::Cp(0), |line| line.score),
+            depth: u32::try_from(outcome.completed_depth.max(0)).unwrap_or(0),
             nodes,
             elapsed: start.elapsed(),
-            pv,
+            pv: best.map(|line| line.pv).unwrap_or_default(),
+            alternatives,
         }
     }
 }
@@ -1801,6 +2276,24 @@ fn extract_pv(tt: &Tt, root: &Chess, first: Move, root_hash: u64) -> Vec<Move> {
     }
     pv
 }
+
+/// Opening, middlegame, endgame and tactical positions shared by the tests, the bench and the
+/// strength measurement.
+#[cfg(test)]
+pub const TEST_FENS: [&str; 12] = [
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+    "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+    "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+    "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+    "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+    "r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R3KB1R w KQ - 0 1",
+    "2rq1rk1/pp1bppbp/3p1np1/8/2PNP3/2N1BP2/PP1Q2PP/2KR1B1R w - - 0 1",
+    "r2q1rk1/ppp2ppp/2n1bn2/2bpp3/4P3/2PP1N2/PPQNBPPP/R1B2RK1 b - - 0 9",
+    "8/8/4kpp1/3p1b2/p6P/2B5/6P1/6K1 b - - 0 47",
+    "6k1/5pp1/7p/8/3q4/6P1/5P1P/3Q2K1 w - - 0 1",
+    "rnbqkb1r/pp2pppp/3p1n2/8/3NP3/2N5/PPP2PPP/R1BQKB1R b KQkq - 2 5",
+];
 
 /// Parses a FEN into a position (shared by the tests of every module).
 #[cfg(test)]
@@ -1929,7 +2422,7 @@ mod tests {
         let engine = engine_ms(1000);
         let result = engine.search(&pos, &AtomicBool::new(false));
         assert_eq!(uci(result.best_move.unwrap()), "a1a8");
-        assert_eq!(result.mate_in(), Some(1));
+        assert_eq!(result.score.mate_in(), Some(1));
     }
 
     #[test]
@@ -1938,7 +2431,7 @@ mod tests {
         let pos = position("2k4K/8/8/8/8/8/Q2R4/8 w - - 0 1");
         let engine = engine_ms(3000);
         let result = engine.search(&pos, &AtomicBool::new(false));
-        assert_eq!(result.mate_in(), Some(2), "unexpected result: {result:?}");
+        assert_eq!(result.score.mate_in(), Some(2), "unexpected result: {result:?}");
     }
 
     #[test]
@@ -1993,5 +2486,262 @@ mod tests {
         let result = engine.search(&pos, &stop);
         assert!(result.best_move.is_some());
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Fixed-depth, single-thread benchmark of the built-in engine. The node total is
+    /// deterministic, so it doubles as a signature: a change that does not alter the search
+    /// tree must keep it, and one that does shows up as a different number.
+    /// Run it with `cargo bench-engine`.
+    #[test]
+    #[ignore = "benchmark: run with `cargo bench-engine`"]
+    #[allow(clippy::cast_precision_loss, reason = "the numbers are only printed")]
+    fn bench_engine() {
+        // `BENCH_DEPTH`, `BENCH_TT_MB` and `BENCH_THREADS` change the depth, the table size and the
+        // number of threads (default: 12, 64, 1). With `BENCH_SHARED_TT=1` one table serves all
+        // the positions, as in the program, where the table lives from one search to the next.
+        let from_env = |name: &str, default: usize| {
+            std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+        let bench_depth = i32::try_from(from_env("BENCH_DEPTH", 12)).unwrap_or(12);
+        let bench_tt_mb = from_env("BENCH_TT_MB", 64);
+        let bench_threads = from_env("BENCH_THREADS", 1);
+        let shared_tt = Arc::new(Tt::new(bench_tt_mb));
+        let shared = from_env("BENCH_SHARED_TT", 0) == 1;
+        // With `BENCH_MOVETIME_MS` every position is searched for that long instead of to a
+        // fixed depth, and the depths reached are added up: deeper in the same time is better.
+        let movetime = std::env::var("BENCH_MOVETIME_MS").ok().and_then(|v| v.parse::<u64>().ok());
+        let mut depth_sum = 0u64;
+
+        let (mut total_nodes, mut total_secs) = (0u64, 0f64);
+        for fen in TEST_FENS {
+            let engine = ChessEngine::with_options(
+                movetime.map_or(Duration::from_secs(600), Duration::from_millis),
+                if shared { Arc::clone(&shared_tt) } else { Arc::new(Tt::new(bench_tt_mb)) },
+                bench_threads,
+            )
+            .with_max_depth(bench_depth);
+            let result = engine.search(&position(fen), &AtomicBool::new(false));
+            let secs = result.elapsed.as_secs_f64();
+            println!(
+                "depth {:>2} nodes {:>9} {:>7.0} knps  {fen}",
+                result.depth,
+                result.nodes,
+                result.nodes as f64 / secs / 1000.0
+            );
+            total_nodes += result.nodes;
+            total_secs += secs;
+            depth_sum += u64::from(result.depth);
+        }
+        println!(
+            "BENCH nodes {total_nodes} time {total_secs:.2}s nps {:.0} depth_sum {depth_sum}",
+            total_nodes as f64 / total_secs
+        );
+    }
+
+    /// Positions met while playing pseudo-random moves from each of the bench positions.
+    fn sample_positions() -> Vec<Chess> {
+        let mut positions = Vec::new();
+        for (n, fen) in TEST_FENS.iter().enumerate() {
+            let mut pos = position(fen);
+            let mut seed = 0x9E37_79B9_7F4A_7C15_u64 ^ (n as u64);
+            for _ in 0..160 {
+                positions.push(pos.clone());
+                let moves = pos.legal_moves();
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let pick = usize::try_from(seed >> 40).unwrap_or(0) % moves.len().max(1);
+                let Some(&m) = moves.get(pick) else { break };
+                pos.play_unchecked(m);
+            }
+        }
+        positions
+    }
+
+    #[test]
+    fn test_quiet_gives_check_matches_playing_the_move() {
+        let (mut checked, mut checks) = (0u32, 0u32);
+        for pos in sample_positions() {
+            for &m in &pos.legal_moves() {
+                if let Some(gives_check) = quiet_gives_check(&pos, m) {
+                    assert_eq!(gives_check, child_of(&pos, m).is_check(), "{pos:?}: {m:?}");
+                    checked += 1;
+                    checks += u32::from(gives_check);
+                }
+            }
+        }
+        assert!(checked > 2000, "only {checked} quiet moves were compared");
+        assert!(checks > 50, "only {checks} checking moves were compared");
+    }
+
+    #[test]
+    fn test_pawn_cache_gives_the_same_evaluation() {
+        // One cache for all positions: hits, misses and replacements are all exercised.
+        let mut cache = PawnCache::new();
+        let positions = sample_positions();
+        for pos in &positions {
+            let expected = evaluate_board(pos.board(), None);
+            assert_eq!(evaluate_board(pos.board(), Some(&mut cache)), expected, "{pos:?}");
+            // The second time the entry is a hit.
+            assert_eq!(evaluate_board(pos.board(), Some(&mut cache)), expected, "{pos:?}");
+        }
+        assert!(positions.len() > 1000);
+    }
+
+    #[test]
+    fn test_score_from_the_search_encoding() {
+        assert_eq!(Score::from_search(37), Score::Cp(37));
+        assert_eq!(Score::from_search(-250), Score::Cp(-250));
+        for n in 1..=6 {
+            assert_eq!(Score::from_search(MATE - (2 * n - 1)), Score::Mate(n));
+            assert_eq!(Score::from_search(-(MATE - (2 * n))), Score::Mate(-n));
+            assert_eq!(Score::Mate(n).mate_in(), Some(n));
+        }
+        assert_eq!(Score::Cp(10).mate_in(), None);
+    }
+
+    #[test]
+    fn test_score_rank_orders_every_score() {
+        let ranked = [
+            Score::Mate(-1),
+            Score::Mate(-4),
+            Score::Cp(-900),
+            Score::Cp(0),
+            Score::Cp(120),
+            Score::Mate(5),
+            Score::Mate(2),
+        ];
+        // Mated sooner is worse than mated later; a quicker mate is better than a slower one.
+        assert!(Score::Mate(-1).rank() < Score::Mate(-4).rank());
+        assert!(Score::Mate(-4).rank() < Score::Cp(-900).rank());
+        assert!(Score::Mate(5).rank() < Score::Mate(2).rank());
+        assert!(ranked.windows(2).skip(1).all(|w| w[0].rank() < w[1].rank()));
+    }
+
+    #[test]
+    fn test_a_forced_move_still_gets_a_real_evaluation() {
+        // White is in check from the rook and has exactly one legal move.
+        let pos = position("8/4k3/8/8/8/3q4/K7/2r5 w - - 0 1");
+        assert_eq!(pos.legal_moves().len(), 1);
+        let started = Instant::now();
+        let result = engine_ms(5000).search(&pos, &AtomicBool::new(false));
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+        assert_eq!(result.best_move, pos.legal_moves().first().copied());
+        assert!(result.depth >= 1 && result.nodes > 0, "{result:?}");
+        assert_eq!(result.pv.first(), result.best_move.as_ref());
+    }
+
+    #[test]
+    fn test_no_moves_only_in_a_finished_game() {
+        let mated = position("R5k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1");
+        assert!(SearchResult::no_moves(&mated).is_some());
+        assert!(SearchResult::no_moves(&Chess::default()).is_none());
+        let result = engine_ms(200).search(&mated, &AtomicBool::new(false));
+        assert!(result.best_move.is_none() && result.pv.is_empty());
+    }
+
+    #[test]
+    fn test_several_lines_start_with_different_legal_moves() {
+        let pos = Chess::default();
+        let engine = engine_ms(600).with_multi_pv(3);
+        let result = engine.search(&pos, &AtomicBool::new(false));
+        assert_eq!(result.alternatives.len(), 2, "{result:?}");
+
+        let mut firsts = vec![result.best_move.unwrap()];
+        firsts.extend(result.alternatives.iter().map(|line| line.pv[0]));
+        assert!(firsts.iter().all(|m| pos.legal_moves().contains(m)));
+        firsts.sort_by_key(|&m| uci(m));
+        firsts.dedup();
+        assert_eq!(firsts.len(), 3, "the lines must start with different moves");
+
+        // A single line has no alternatives.
+        assert!(engine_ms(200).search(&pos, &AtomicBool::new(false)).alternatives.is_empty());
+    }
+
+    #[test]
+    fn test_lines_never_exceed_the_legal_moves() {
+        // Two legal moves, five lines asked for.
+        let pos = position("7k/8/8/8/8/8/6q1/5K2 w - - 0 1");
+        assert_eq!(pos.legal_moves().len(), 2);
+        let result = engine_ms(300).with_multi_pv(5).search(&pos, &AtomicBool::new(false));
+        assert_eq!(result.alternatives.len() + 1, pos.legal_moves().len());
+    }
+
+    #[test]
+    fn test_progress_is_reported_once_per_completed_depth() {
+        use std::sync::Mutex;
+        let depths = Mutex::new(Vec::new());
+        let on_progress = |progress: &Progress| {
+            assert!(matches!(progress.pv.as_slice(), [_, ..]));
+            depths.lock().unwrap().push(progress.depth);
+        };
+        let result = engine_ms(500).search_with_progress(
+            &Chess::default(),
+            &AtomicBool::new(false),
+            Some(&on_progress),
+        );
+        let depths = depths.into_inner().unwrap();
+        assert!(depths.len() >= 4, "{depths:?}");
+        assert!(depths.windows(2).all(|w| w[0] < w[1]), "{depths:?}");
+        assert!(depths.last().is_some_and(|&d| d <= result.depth.max(1) + 1));
+    }
+
+    #[test]
+    fn test_node_limit_ends_the_search() {
+        let engine = ChessEngine::with_options(Duration::from_secs(30), Arc::new(Tt::new(16)), 1)
+            .with_max_nodes(60_000);
+        let started = Instant::now();
+        let result = engine.search(&Chess::default(), &AtomicBool::new(false));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(result.best_move.is_some());
+        assert!(result.nodes < 60_000 + 4096, "{} nodes", result.nodes);
+    }
+
+    #[test]
+    fn test_table_size_follows_the_work_within_its_limits() {
+        let size = |secs, threads| tt_mb_for(Duration::from_secs(secs), threads);
+        // Short searches get the smallest table, long ones on many threads the largest.
+        assert_eq!(size(1, 1), MIN_TT_MB);
+        assert_eq!(size(1, 7), MIN_TT_MB);
+        assert_eq!(size(10, 7), MAX_TT_MB);
+        assert_eq!(size(600, 64), MAX_TT_MB);
+        assert_eq!(tt_mb_for(Duration::ZERO, 0), MIN_TT_MB);
+        for secs in 1..=40 {
+            for threads in 1..=16 {
+                let mb = size(secs, threads);
+                assert!(mb.is_power_of_two() && (MIN_TT_MB..=MAX_TT_MB).contains(&mb));
+                assert!(mb <= size(secs + 1, threads) && mb <= size(secs, threads + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn test_the_thread_count_of_a_search_is_kept_sane() {
+        assert!(logical_threads() >= 1);
+        let tt = || Arc::new(Tt::new(8));
+        let think = Duration::from_millis(50);
+        assert_eq!(ChessEngine::with_options(think, tt(), 0).threads, 1);
+        assert_eq!(ChessEngine::with_options(think, tt(), 6).threads, 6);
+        assert_eq!(ChessEngine::with_options(think, tt(), 100_000).threads, MAX_SEARCH_THREADS);
+    }
+
+    #[test]
+    fn test_search_options_builders() {
+        let options = SearchOptions::new(Duration::from_secs(2)).with_lines(3).with_threads(5);
+        assert_eq!((options.lines, options.threads), (3, 5));
+        assert_eq!(options.think, Duration::from_secs(2));
+        let default = SearchOptions::new(Duration::from_secs(1));
+        assert_eq!((default.lines, default.threads), (1, 1));
+    }
+
+    #[test]
+    fn test_many_threads_find_the_same_mate() {
+        // More threads than cores: the search must stay correct, whatever the machine.
+        let pos = position("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1");
+        let engine =
+            ChessEngine::with_options(Duration::from_millis(600), Arc::new(Tt::new(8)), 24);
+        let result = engine.search(&pos, &AtomicBool::new(false));
+        assert_eq!(result.score.mate_in(), Some(1), "{result:?}");
+        assert_eq!(uci(result.best_move.unwrap()), "d1d8");
     }
 }
