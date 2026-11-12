@@ -1155,6 +1155,33 @@ impl Score {
     }
 }
 
+/// Extra numbers an external engine reports while it searches. A field is `None` when the
+/// engine does not say; the built-in engine reports none of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchStats {
+    /// Deepest line looked at (`seldepth`), counting the extensions of the search.
+    pub seldepth: Option<u32>,
+    /// Nodes searched per second.
+    pub nps: Option<u64>,
+    /// How full the transposition table is, in permille (`hashfull`).
+    pub hashfull: Option<u16>,
+    /// Endgame tablebase hits.
+    pub tbhits: Option<u64>,
+}
+
+impl SearchStats {
+    /// The numbers of `self`, with every one that `newer` reports replaced by the newer value.
+    #[must_use]
+    pub fn updated_by(self, newer: Self) -> Self {
+        Self {
+            seldepth: newer.seldepth.or(self.seldepth),
+            nps: newer.nps.or(self.nps),
+            hashfull: newer.hashfull.or(self.hashfull),
+            tbhits: newer.tbhits.or(self.tbhits),
+        }
+    }
+}
+
 /// One line of a search: a first move, what it is worth and the expected continuation.
 #[derive(Debug, Clone)]
 pub struct Line {
@@ -1175,6 +1202,8 @@ pub struct SearchResult {
     pub pv: Vec<Move>,
     /// The next best moves, best first, when more than one line was asked for.
     pub alternatives: Vec<Line>,
+    /// What the engine reported besides the result itself.
+    pub stats: SearchStats,
 }
 
 impl SearchResult {
@@ -1189,6 +1218,7 @@ impl SearchResult {
             elapsed: Duration::ZERO,
             pv: Vec::new(),
             alternatives: Vec::new(),
+            stats: SearchStats::default(),
         })
     }
 }
@@ -1199,6 +1229,7 @@ pub struct Progress {
     pub depth: u32,
     pub score: Score,
     pub pv: Vec<Move>,
+    pub stats: SearchStats,
 }
 
 /// Receives the progress of a search. It is called from a search thread, so it has to be quick.
@@ -1968,6 +1999,7 @@ impl<'a> Searcher<'a> {
             depth: u32::try_from(depth).unwrap_or(0),
             score: Score::from_search(score),
             pv: extract_pv(self.shared.tt, root, best_move, root_hash),
+            stats: SearchStats::default(),
         });
     }
 }
@@ -2037,12 +2069,24 @@ pub struct SearchOptions {
     pub lines: usize,
     /// How many threads to search with.
     pub threads: usize,
+    /// Stop after this many nodes even if there is time left (`None`: only the time counts).
+    /// With a node limit and one thread the search is reproducible, which the strength
+    /// measurement relies on.
+    pub nodes: Option<u64>,
 }
 
 impl SearchOptions {
     /// A single line on a single thread.
     pub const fn new(think: Duration) -> Self {
-        Self { think, lines: 1, threads: 1 }
+        Self { think, lines: 1, threads: 1, nodes: None }
+    }
+
+    /// Limits the search to `nodes` nodes (the time still applies as an upper bound).
+    #[cfg(test)]
+    #[must_use]
+    pub const fn with_nodes(mut self, nodes: u64) -> Self {
+        self.nodes = Some(nodes);
+        self
     }
 
     #[must_use]
@@ -2128,7 +2172,6 @@ impl ChessEngine {
     }
 
     /// Stops every thread after `nodes` nodes.
-    #[cfg(test)]
     #[must_use]
     pub const fn with_max_nodes(mut self, nodes: u64) -> Self {
         self.max_nodes = nodes;
@@ -2241,6 +2284,7 @@ impl ChessEngine {
             elapsed: start.elapsed(),
             pv: best.map(|line| line.pv).unwrap_or_default(),
             alternatives,
+            stats: SearchStats::default(),
         }
     }
 }

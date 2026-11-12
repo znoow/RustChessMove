@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::engine::{
-    ChessEngine, Progress, ProgressCallback, Score, SearchOptions, SearchResult, Tt,
+    ChessEngine, Progress, ProgressCallback, Score, SearchOptions, SearchResult, SearchStats, Tt,
     logical_threads, tt_mb_for,
 };
 use crate::uci_engine::{self, UciEngine};
@@ -104,9 +104,12 @@ impl Engines {
                 Err(err) => failure = Some(err),
             }
         }
-        let result = ChessEngine::with_options(options.think, tt, options.threads)
-            .with_multi_pv(options.lines)
-            .search_with_progress(pos, stop, progress);
+        let mut engine = ChessEngine::with_options(options.think, tt, options.threads)
+            .with_multi_pv(options.lines);
+        if let Some(nodes) = options.nodes {
+            engine = engine.with_max_nodes(nodes);
+        }
+        let result = engine.search_with_progress(pos, stop, progress);
         let note =
             failure.map(|f| format!("Reckless was not available ({f}); used the built-in engine."));
         (result, "Built-in engine".to_owned(), note)
@@ -183,6 +186,52 @@ fn format_score(score: Score) -> String {
         Score::Mate(n) => format!("mated in {}", -n),
         Score::Cp(cp) => format!("{:+.2}", f64::from(cp) / 100.0),
     }
+}
+
+/// A count of nodes the way the user reads it: "512", "48k" or "3.4M".
+fn format_count(count: u64) -> String {
+    if count >= 1_000_000 {
+        let tenths = (count + 50_000) / 100_000;
+        format!("{}.{}M", tenths / 10, tenths % 10)
+    } else if count >= 1_000 {
+        format!("{}k", count / 1_000)
+    } else {
+        count.to_string()
+    }
+}
+
+/// The depth of a search, with the deepest line looked at when the engine says it: "14/19".
+fn format_depth(depth: u32, stats: &SearchStats) -> String {
+    match stats.seldepth {
+        Some(deepest) if deepest > depth => format!("{depth}/{deepest}"),
+        _ => depth.to_string(),
+    }
+}
+
+/// What an engine reported besides the result, ready to follow "depth .., eval ..": speed, how
+/// full the hash table is and tablebase hits, each only when it is known and worth saying.
+fn format_stats(stats: &SearchStats) -> String {
+    let mut out = String::new();
+    if let Some(nps) = stats.nps {
+        let _ = write!(out, ", {} nps", format_count(nps));
+    }
+    if let Some(permille) = stats.hashfull {
+        let _ = write!(out, ", hash {}%", permille / 10);
+    }
+    if let Some(hits) = stats.tbhits.filter(|&hits| hits > 0) {
+        let _ = write!(out, ", {} tablebase hits", format_count(hits));
+    }
+    out
+}
+
+/// Nodes per second worked out from a finished search, for an engine that does not report it.
+/// A search shorter than 50 ms is too short for the figure to mean anything.
+fn nodes_per_second(nodes: u64, elapsed: Duration) -> Option<u64> {
+    let millis = elapsed.as_millis();
+    if millis < 50 {
+        return None;
+    }
+    u64::try_from(u128::from(nodes) * 1_000 / millis).ok()
 }
 
 /// Checks whether placing a piece from the palette stays within the manual placement limits.
@@ -898,9 +947,10 @@ impl RustChessMoveApp {
                 let (position, tx, ctx) = (chess_pos.clone(), tx.clone(), ctx.clone());
                 move |progress: &Progress| {
                     let text = format!(
-                        "depth {}, eval {}: {}",
-                        progress.depth,
+                        "depth {}, eval {}{}: {}",
+                        format_depth(progress.depth, &progress.stats),
                         format_score(progress.score),
+                        format_stats(&progress.stats),
                         Self::format_pv(&position, &progress.pv)
                     );
                     let _ = tx.send(EngineMessage::Progress { search_id, text });
@@ -995,15 +1045,12 @@ impl RustChessMoveApp {
 
     fn describe_result(result: &SearchResult) -> String {
         let eval = format_score(result.score);
-        let nodes = if result.nodes >= 1_000_000 {
-            let tenths = (result.nodes + 50_000) / 100_000;
-            format!("{}.{}M nodes", tenths / 10, tenths % 10)
-        } else {
-            format!("{}k nodes", result.nodes / 1000)
-        };
+        let depth = format_depth(result.depth, &result.stats);
+        let nodes = format_count(result.nodes);
+        let nps = result.stats.nps.or_else(|| nodes_per_second(result.nodes, result.elapsed));
+        let extra = format_stats(&SearchStats { nps, ..result.stats });
         format!(
-            "depth {}, eval {eval}, {nodes}, {:.1}s",
-            result.depth,
+            "depth {depth}, eval {eval}, {nodes} nodes, {:.1}s{extra}",
             result.elapsed.as_secs_f32()
         )
     }
@@ -2770,6 +2817,68 @@ mod tests {
     }
 
     #[test]
+    fn test_counts_are_shortened_for_reading() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_000), "1k");
+        assert_eq!(format_count(48_500), "48k");
+        assert_eq!(format_count(1_000_000), "1.0M");
+        assert_eq!(format_count(3_449_999), "3.4M");
+        assert_eq!(format_count(3_450_000), "3.5M");
+    }
+
+    #[test]
+    fn test_engine_statistics_are_described_only_when_known() {
+        assert_eq!(format_stats(&SearchStats::default()), "");
+
+        let stats = SearchStats {
+            seldepth: Some(19),
+            nps: Some(3_400_000),
+            hashfull: Some(127),
+            tbhits: Some(0),
+        };
+        // No tablebase hits is not worth saying.
+        assert_eq!(format_stats(&stats), ", 3.4M nps, hash 12%");
+        let with_hits = SearchStats { tbhits: Some(1_500), ..stats };
+        assert_eq!(format_stats(&with_hits), ", 3.4M nps, hash 12%, 1k tablebase hits");
+
+        assert_eq!(format_depth(14, &stats), "14/19");
+        assert_eq!(format_depth(14, &SearchStats { seldepth: Some(14), ..stats }), "14");
+        assert_eq!(format_depth(14, &SearchStats::default()), "14");
+    }
+
+    #[test]
+    fn test_speed_is_worked_out_for_engines_that_do_not_report_it() {
+        assert_eq!(nodes_per_second(500_000, Duration::from_millis(500)), Some(1_000_000));
+        assert_eq!(nodes_per_second(10, Duration::from_millis(49)), None);
+        assert_eq!(nodes_per_second(10, Duration::ZERO), None);
+
+        let m = Chess::default().legal_moves()[0];
+        let mut result = SearchResult {
+            best_move: Some(m),
+            score: Score::Cp(35),
+            depth: 9,
+            nodes: 2_000_000,
+            elapsed: Duration::from_secs(1),
+            pv: vec![m],
+            alternatives: Vec::new(),
+            stats: SearchStats::default(),
+        };
+        let built_in = RustChessMoveApp::describe_result(&result);
+        assert_eq!(built_in, "depth 9, eval +0.35, 2.0M nodes, 1.0s, 2.0M nps");
+
+        // What an external engine reports wins over the worked-out speed.
+        result.stats = SearchStats {
+            seldepth: Some(12),
+            nps: Some(1_900_000),
+            hashfull: Some(40),
+            tbhits: None,
+        };
+        let external = RustChessMoveApp::describe_result(&result);
+        assert_eq!(external, "depth 9/12, eval +0.35, 2.0M nodes, 1.0s, 1.9M nps, hash 4%");
+    }
+
+    #[test]
     fn test_stale_engine_results_are_ignored() {
         let mut app = test_app();
         app.calculating_since = Some(Instant::now());
@@ -2785,6 +2894,7 @@ mod tests {
             elapsed: Duration::ZERO,
             pv: vec![m],
             alternatives: Vec::new(),
+            stats: SearchStats::default(),
         };
         app.handle_engine_result(&EngineResult {
             search_id: 4,
@@ -2967,6 +3077,7 @@ mod tests {
                 elapsed: Duration::ZERO,
                 pv: vec![castle],
                 alternatives: Vec::new(),
+                stats: SearchStats::default(),
             },
             engine_name: "test".to_owned(),
             note: None,
@@ -3016,6 +3127,7 @@ mod tests {
                 elapsed: Duration::ZERO,
                 pv: vec![castle],
                 alternatives: Vec::new(),
+                stats: SearchStats::default(),
             },
             engine_name: "test".to_owned(),
             note: None,
