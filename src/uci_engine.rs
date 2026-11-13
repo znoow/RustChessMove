@@ -1076,7 +1076,9 @@ mod tests {
         let result = engine
             .search(
                 &pos,
-                SearchOptions::new(Duration::from_millis(500)).with_lines(3),
+                // A node limit, not a time limit: on a busy machine a time limit can end the
+                // search in the middle of an iteration, with the lines at different depths.
+                SearchOptions::new(Duration::from_secs(30)).with_lines(3).with_nodes(300_000),
                 &stop,
                 Some(&on_progress),
             )

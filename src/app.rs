@@ -286,6 +286,18 @@ const CALCULATE_ICON_GAP: f32 = 3.0;
 /// Below this board width the status box is placed under the Calculate button, not beside it.
 const CALCULATE_ROW_MIN_WIDTH: f32 = 400.0;
 
+/// Height of the status box. The column of buttons beside it ("Calculate next move", "Stop",
+/// "Engine plays as") has the same height, so nothing moves when "Stop" appears. Long messages
+/// scroll inside the box instead of making the window taller.
+const STATUS_BOX_HEIGHT: f32 = 116.0;
+
+/// Height of the buttons under the status box (Undo, Redo, FEN, Flip Board, Reset Board).
+const BOARD_BUTTON_HEIGHT: f32 = 30.0;
+
+/// Smallest width of Undo / Redo / FEN for the five board buttons to share one row. On a
+/// smaller board they go on two rows.
+const MIN_SMALL_BUTTON_WIDTH: f32 = 54.0;
+
 /// Width of the "Options & Controls" dialog. It never depends on the size of the board,
 /// so a control never moves under the mouse while it is being dragged.
 const SETTINGS_DIALOG_WIDTH: f32 = 400.0;
@@ -299,7 +311,6 @@ struct Settings {
     auto_move: bool,
     /// Draw an arrow for the calculated move.
     show_arrow: bool,
-    engine_color: Color,
     engine_kind: EngineKind,
     board_scale_pct: u16,
     /// How many lines (best moves) the engine looks for.
@@ -911,7 +922,7 @@ impl RustChessMoveApp {
             self.status_message = format!(
                 "Can not calculate a move for {engine:?}: the {checked:?} king is in check, so \
                  {checked:?} has to answer the check first. Move a {checked:?} piece yourself, \
-                 or set \"Engine plays as\" to {checked:?} in Options & Controls.",
+                 or set \"Engine plays as\" to {checked:?} under the Calculate button.",
                 engine = self.engine_color
             );
             return;
@@ -1050,7 +1061,7 @@ impl RustChessMoveApp {
         let nps = result.stats.nps.or_else(|| nodes_per_second(result.nodes, result.elapsed));
         let extra = format_stats(&SearchStats { nps, ..result.stats });
         format!(
-            "depth {depth}, eval {eval}, {nodes} nodes, {:.1}s{extra}",
+            "depth {depth}, eval {eval}, {nodes} nodes{extra}, thinking time {:.1}s",
             result.elapsed.as_secs_f32()
         )
     }
@@ -1784,7 +1795,6 @@ impl RustChessMoveApp {
             think_time_secs: self.think_time_secs,
             auto_move: self.auto_move,
             show_arrow: self.show_arrow,
-            engine_color: self.engine_color,
             engine_kind: self.engine_kind,
             board_scale_pct: self.board_scale_pct,
             lines: self.lines,
@@ -1796,7 +1806,6 @@ impl RustChessMoveApp {
         self.think_time_secs = s.think_time_secs;
         self.auto_move = s.auto_move;
         self.show_arrow = s.show_arrow;
-        self.engine_color = s.engine_color;
         self.engine_kind = s.engine_kind;
         self.lines = s.lines.clamp(1, MAX_LINES);
         self.threads = s.threads.clamp(1, logical_threads());
@@ -1852,14 +1861,6 @@ impl RustChessMoveApp {
                 "Move the piece automatically for the calculated move",
             );
             ui.checkbox(&mut draft.show_arrow, "Show an arrow for the calculated move");
-            ui.add_space(10.0);
-
-            // Engine side selector (Black or White)
-            ui.horizontal(|ui| {
-                ui.label("Engine plays as:");
-                ui.radio_value(&mut draft.engine_color, Color::Black, "Black");
-                ui.radio_value(&mut draft.engine_color, Color::White, "White");
-            });
             ui.add_space(10.0);
 
             // Which engine calculates the moves
@@ -1929,15 +1930,17 @@ impl RustChessMoveApp {
         }
     }
 
-    /// Row under the bottom palette: the "Calculate next move" button (with "Stop" while
-    /// searching) and the status box on its right, then the board buttons. Everything is
-    /// at most as wide as the board, so the window can be as narrow as the board itself.
-    /// On a small board the status box goes below the buttons instead of beside them.
+    /// Everything under the bottom palette: the "Calculate next move" button (with "Stop"
+    /// while searching) and "Engine plays as" in a column, the status box beside it, then one
+    /// row of board buttons. Everything is at most as wide as the board, so the window can be
+    /// as narrow as the board itself. On a small board the status box goes below the buttons
+    /// instead of beside them, and the board buttons use two rows.
     fn render_action_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let row_width = BASE_BOARD_SIZE * self.board_scale();
         let spacing = ui.spacing().item_spacing.x;
         let side_by_side = row_width >= CALCULATE_ROW_MIN_WIDTH;
         let calc_width = if side_by_side { CALCULATE_BUTTON_WIDTH } else { row_width };
+        let status_width = if side_by_side { row_width - calc_width - spacing } else { row_width };
         let layout = if side_by_side {
             egui::Layout::left_to_right(egui::Align::TOP)
         } else {
@@ -1945,76 +1948,156 @@ impl RustChessMoveApp {
         };
 
         ui.allocate_ui_with_layout(Vec2::new(row_width, 0.0), layout, |ui| {
-            ui.vertical(|ui| {
-                // The button is drawn empty and its caption is painted by hand: the "♟"
-                // comes from a fallback font whose line metrics are different from the
-                // text font, which pushed the whole label off-centre inside a normal
-                // button. Icon and text are laid out separately, each centred on the
-                // vertical middle of the button.
-                let calculate =
-                    egui::Button::new("").min_size(Vec2::new(calc_width, CALCULATE_BUTTON_HEIGHT));
-                let response = ui.add_enabled(!self.is_calculating(), calculate);
-                Self::paint_calculate_caption(ui, &response);
-                if response.clicked() {
-                    self.calculate_next_move(ctx);
-                }
+            ui.vertical(|ui| self.render_calculate_column(ui, ctx, calc_width, side_by_side));
+            self.render_status_box(ui, status_width);
+        });
 
-                // Stop button: ends the search early and keeps the best move so far
-                if self.is_calculating() && wide_button(ui, true, "Stop", calc_width, 28.0) {
-                    self.stop_flag.store(true, Ordering::Relaxed);
-                }
+        ui.add_space(8.0);
+        self.render_board_buttons(ui, row_width);
+    }
+
+    /// "Calculate next move", "Stop" (only while searching) and "Engine plays as", top to
+    /// bottom. With the status box beside it, the column is as high as that box and
+    /// "Engine plays as" sits at its bottom edge, below "Stop" when that is shown.
+    fn render_calculate_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        width: f32,
+        side_by_side: bool,
+    ) {
+        // The button is drawn empty and its caption is painted by hand: the "♟" comes from a
+        // fallback font whose line metrics are different from the text font, which pushed
+        // the whole label off-centre inside a normal button. Icon and text are laid out
+        // separately, each centred on the vertical middle of the button.
+        let calculate = egui::Button::new("").min_size(Vec2::new(width, CALCULATE_BUTTON_HEIGHT));
+        let response = ui.add_enabled(!self.is_calculating(), calculate);
+        Self::paint_calculate_caption(ui, &response);
+        if response.clicked() {
+            self.calculate_next_move(ctx);
+        }
+
+        // Stop button: ends the search early and keeps the best move so far. In a vertical
+        // column a button's text would sit at the left edge; the centred layout puts it in
+        // the middle like the other buttons.
+        if self.is_calculating() {
+            let layout = egui::Layout::top_down(egui::Align::Center);
+            let stop = ui.allocate_ui_with_layout(Vec2::new(width, 28.0), layout, |ui| {
+                wide_button(ui, true, "Stop", width, 28.0)
             });
+            if stop.inner {
+                self.stop_flag.store(true, Ordering::Relaxed);
+            }
+        }
 
-            // The status box fills what is left of the board width and wraps its text.
-            // Inside a left-to-right row labels do not wrap by default, which let a long
-            // message push the box wider than the board: so the content is a vertical
-            // block and the message is told to wrap explicitly.
-            ui.group(|ui| {
-                ui.set_width(90.0);
-                ui.set_min_height(90.0);
-                ui.vertical(|ui| {
+        if side_by_side {
+            let free = STATUS_BOX_HEIGHT - ui.min_rect().height() - ui.spacing().interact_size.y;
+            ui.add_space(free.max(ui.spacing().item_spacing.y));
+        }
+        self.render_engine_side(ui);
+    }
+
+    /// "Engine plays as: Black / White". The side cannot change while a search runs, because
+    /// that search is for the side it was started for.
+    fn render_engine_side(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(!self.is_calculating(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Engine plays as:");
+                ui.radio_value(&mut self.engine_color, Color::Black, "Black");
+                ui.radio_value(&mut self.engine_color, Color::White, "White");
+            });
+        });
+    }
+
+    /// The status box: `width` wide and `STATUS_BOX_HEIGHT` high. The message wraps inside
+    /// it (inside a left-to-right row a label would not wrap by default, and a long message
+    /// would push the box wider than the board) and scrolls when it is too long for the box.
+    fn render_status_box(&self, ui: &mut egui::Ui, width: f32) {
+        let frame = egui::Frame::group(ui.style());
+        let margin = frame.total_margin().sum();
+        frame.show(ui, |ui| {
+            let inner = Vec2::new(width, STATUS_BOX_HEIGHT) - margin;
+            ui.set_min_size(inner);
+            ui.set_max_width(inner.x);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Status / Info:").strong());
-                    ui.add(egui::Label::new(&self.status_message).wrap());
                     if self.is_calculating() {
                         ui.spinner();
                     }
                 });
+                let body = inner.y - ui.min_rect().height() - ui.spacing().item_spacing.y;
+                egui::ScrollArea::vertical()
+                    .id_salt("status_scroll")
+                    .auto_shrink([false, false])
+                    .max_height(body.max(0.0))
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(&self.status_message).wrap());
+                    });
             });
         });
-
-        ui.add_space(8.0);
-        let half = ((row_width - spacing) / 2.0).clamp(80.0, 200.0);
-        ui.horizontal(|ui| {
-            if wide_button(ui, true, "🔄 Flip Board", half, 32.0) {
-                self.orientation.flipped = !self.orientation.flipped;
-            }
-            if wide_button(ui, true, "♻ Reset Board", half, 32.0) {
-                self.reset_board();
-            }
-        });
-
-        ui.add_space(4.0);
-        let third = (2.0_f32.mul_add(-spacing, row_width) / 3.0).clamp(60.0, 130.0);
-        ui.horizontal(|ui| {
-            let undo = ui.add_enabled(
-                !self.undo_stack.is_empty(),
-                egui::Button::new("Undo").min_size(Vec2::new(third, 28.0)),
-            );
-            if undo.on_hover_text("Ctrl+Z").clicked() {
-                self.undo();
-            }
-            let redo = ui.add_enabled(
-                !self.redo_stack.is_empty(),
-                egui::Button::new("Redo").min_size(Vec2::new(third, 28.0)),
-            );
-            if redo.on_hover_text("Ctrl+Y").clicked() {
-                self.redo();
-            }
-            if wide_button(ui, true, "FEN", third, 28.0) {
-                self.fen_dialog = Some(FenDialog { text: self.current_fen(), error: None });
-            }
-        });
     }
+
+    /// Undo, Redo, FEN, Flip Board and Reset Board in one row as wide as the board. The two
+    /// long labels get the width they need and the others share the rest; when that is too
+    /// little for Undo / Redo / FEN (a small board), the buttons use two rows.
+    fn render_board_buttons(&mut self, ui: &mut egui::Ui, row_width: f32) {
+        let spacing = ui.spacing().item_spacing.x;
+        let wide = natural_button_width(ui, FLIP_LABEL).max(natural_button_width(ui, RESET_LABEL));
+        let free = 2.0_f32.mul_add(-wide, 4.0_f32.mul_add(-spacing, row_width));
+        let small = (free / 3.0).floor();
+
+        if small >= MIN_SMALL_BUTTON_WIDTH {
+            ui.horizontal(|ui| {
+                self.history_buttons(ui, small);
+                self.board_buttons(ui, wide);
+            });
+        } else {
+            let half = ((row_width - spacing) / 2.0).clamp(80.0, 200.0);
+            let third = (2.0_f32.mul_add(-spacing, row_width) / 3.0).clamp(60.0, 130.0);
+            ui.horizontal(|ui| self.board_buttons(ui, half));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| self.history_buttons(ui, third));
+        }
+    }
+
+    /// Undo, Redo and FEN, each `width` wide.
+    fn history_buttons(&mut self, ui: &mut egui::Ui, width: f32) {
+        let size = Vec2::new(width, BOARD_BUTTON_HEIGHT);
+        let undo =
+            ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo").min_size(size));
+        if undo.on_hover_text("Ctrl+Z").clicked() {
+            self.undo();
+        }
+        let redo =
+            ui.add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo").min_size(size));
+        if redo.on_hover_text("Ctrl+Y").clicked() {
+            self.redo();
+        }
+        if wide_button(ui, true, "FEN", width, BOARD_BUTTON_HEIGHT) {
+            self.fen_dialog = Some(FenDialog { text: self.current_fen(), error: None });
+        }
+    }
+
+    /// Flip Board and Reset Board, each `width` wide.
+    fn board_buttons(&mut self, ui: &mut egui::Ui, width: f32) {
+        if wide_button(ui, true, FLIP_LABEL, width, BOARD_BUTTON_HEIGHT) {
+            self.orientation.flipped = !self.orientation.flipped;
+        }
+        if wide_button(ui, true, RESET_LABEL, width, BOARD_BUTTON_HEIGHT) {
+            self.reset_board();
+        }
+    }
+}
+
+const FLIP_LABEL: &str = "🔄 Flip Board";
+const RESET_LABEL: &str = "♻ Reset Board";
+
+/// The width a button needs for `text`, so a button given exactly this much never grows.
+fn natural_button_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER);
+    ui.spacing().button_padding.x.mul_add(2.0, galley.size().x.ceil() + 2.0)
 }
 
 /// A button of the given minimum size; returns true when it was clicked.
@@ -2231,12 +2314,10 @@ mod tests {
         draft.auto_move = !before.auto_move;
         draft.show_arrow = !before.show_arrow;
         draft.threads = 1;
-        draft.engine_color = !before.engine_color;
         draft.board_scale_pct = 10_000;
         app.settings_dialog = Some(draft);
         assert_eq!(app.think_time_secs, before.think_time_secs);
         assert_eq!(app.auto_move, before.auto_move);
-        assert_eq!(app.engine_color, before.engine_color);
 
         // "OK" applies the copy (the zoom stays inside its range).
         app.apply_settings(draft);
@@ -2244,7 +2325,6 @@ mod tests {
         assert_eq!(app.auto_move, draft.auto_move);
         assert_eq!(app.show_arrow, draft.show_arrow);
         assert_eq!(app.threads, 1);
-        assert_eq!(app.engine_color, draft.engine_color);
         assert_eq!(app.board_scale_pct, MAX_BOARD_SCALE_PCT);
     }
 
@@ -2280,6 +2360,82 @@ mod tests {
             let w = action_bar_width(&mut app, long);
             assert!(w <= board + 1.0, "zoom {pct} %: bar {w} px wider than board {board} px");
         }
+    }
+
+    /// Width and height that `render` takes in the very first frames.
+    fn measure(
+        app: &mut RustChessMoveApp,
+        render: impl Fn(&mut RustChessMoveApp, &mut egui::Ui, &egui::Context),
+    ) -> Vec2 {
+        let ctx = egui::Context::default();
+        let mut size = Vec2::ZERO;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1200.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let origin = ui.cursor().min;
+                render(app, ui, &ctx);
+                size = ui.min_rect().max - origin;
+            });
+            output.textures_delta.clear();
+        }
+        size
+    }
+
+    #[test]
+    fn test_action_bar_keeps_its_height_when_stop_appears() {
+        // With the status box beside the buttons (a board of at least `CALCULATE_ROW_MIN_WIDTH`
+        // points). On a smaller board the status box is below them and "Stop" adds a row, but
+        // there the board leaves plenty of room in the window.
+        for pct in [85, 100, 125, MAX_BOARD_SCALE_PCT] {
+            let mut app = test_app();
+            app.board_scale_pct = pct;
+            let idle = measure(&mut app, RustChessMoveApp::render_action_bar);
+            app.calculating_since = Some(Instant::now());
+            let busy = measure(&mut app, RustChessMoveApp::render_action_bar);
+            assert!(
+                (idle.y - busy.y).abs() < 1.0,
+                "zoom {pct} %: {} px idle, {} px while calculating",
+                idle.y,
+                busy.y
+            );
+        }
+    }
+
+    #[test]
+    fn test_action_bar_is_not_taller_than_the_window_allows() {
+        // The window is 822 points high and fits the board, both palettes and this bar. The
+        // bar was about 178 points high with the two rows of board buttons it used to have.
+        let mut app = test_app();
+        let size = measure(&mut app, RustChessMoveApp::render_action_bar);
+        assert!(size.y <= 170.0, "action bar is {} px high", size.y);
+        assert!(size.y >= STATUS_BOX_HEIGHT, "action bar is {} px high", size.y);
+    }
+
+    #[test]
+    fn test_board_buttons_share_one_row_only_on_a_wide_enough_board() {
+        let mut app = test_app();
+        let wide = measure(&mut app, |app, ui, _| app.render_board_buttons(ui, 480.0));
+        let narrow = measure(&mut app, |app, ui, _| app.render_board_buttons(ui, 240.0));
+        // One row of buttons, as wide as the board (and no wider) ...
+        assert!(wide.y <= BOARD_BUTTON_HEIGHT + 8.0, "{wide:?}");
+        assert!(wide.x <= 480.0 + 1.0 && wide.x >= 470.0, "{wide:?}");
+        // ... and two rows when the small buttons would get too narrow.
+        assert!(narrow.y >= 2.0 * BOARD_BUTTON_HEIGHT, "{narrow:?}");
+        assert!(narrow.x <= 240.0 + 1.0, "{narrow:?}");
+    }
+
+    #[test]
+    fn test_engine_side_is_part_of_the_main_window_and_not_of_the_dialog() {
+        // The dialog edits a copy of the settings; "Engine plays as" is not among them.
+        let mut app = test_app();
+        app.engine_color = Color::White;
+        let copy = app.current_settings();
+        app.engine_color = Color::Black;
+        app.apply_settings(copy);
+        assert_eq!(app.engine_color, Color::Black);
     }
 
     #[test]
@@ -2865,7 +3021,7 @@ mod tests {
             stats: SearchStats::default(),
         };
         let built_in = RustChessMoveApp::describe_result(&result);
-        assert_eq!(built_in, "depth 9, eval +0.35, 2.0M nodes, 1.0s, 2.0M nps");
+        assert_eq!(built_in, "depth 9, eval +0.35, 2.0M nodes, 2.0M nps, thinking time 1.0s");
 
         // What an external engine reports wins over the worked-out speed.
         result.stats = SearchStats {
@@ -2875,7 +3031,7 @@ mod tests {
             tbhits: None,
         };
         let external = RustChessMoveApp::describe_result(&result);
-        assert_eq!(external, "depth 9/12, eval +0.35, 2.0M nodes, 1.0s, 1.9M nps, hash 4%");
+        assert_eq!(external, "depth 9/12, eval +0.35, 2.0M nodes, 1.9M nps, hash 4%, thinking time 1.0s");
     }
 
     #[test]
