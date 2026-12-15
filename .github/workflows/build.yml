@@ -33,7 +33,7 @@ jobs:
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
           components: clippy, rustfmt
 

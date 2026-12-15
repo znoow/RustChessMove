@@ -17,6 +17,7 @@ use crate::engine::{
     ChessEngine, Progress, ProgressCallback, Score, SearchOptions, SearchResult, SearchStats, Tt,
     logical_threads, tt_mb_for,
 };
+use crate::native_engine::{BoardKind, NativeEngine, NativeTt};
 use crate::uci_engine::{self, UciEngine};
 
 pub struct EngineResult {
@@ -45,7 +46,12 @@ enum EngineMessage {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EngineKind {
     Reckless,
+    /// The first built-in engine: its own search and evaluation on the shakmaty board.
     Builtin,
+    /// The built-in engine on its own copy-make board, with an NNUE evaluation.
+    Native,
+    /// The same search and network on the gigachess board and move generator.
+    Gigachess,
 }
 
 /// The engines that can answer a search, shared between the UI and the search threads.
@@ -57,8 +63,32 @@ struct Engines {
     /// Transposition table of the built-in engine and its size in MiB. It is replaced by an
     /// empty one for a new game and when the thinking time (so the right size) changes.
     table: Mutex<(usize, Arc<Tt>)>,
+    /// Transposition table of the native engine, created by its first search.
+    native_table: Mutex<(BoardKind, usize, Option<Arc<NativeTt>>)>,
     /// Set when a new game starts: the next search tells the engines to forget the old one.
     new_game: AtomicBool,
+}
+
+/// The radio buttons that choose the engine.
+fn engine_choice(ui: &mut egui::Ui, kind: &mut EngineKind, reckless_available: bool) {
+    ui.horizontal(|ui| {
+        ui.label("Engine:");
+        ui.add_enabled_ui(reckless_available, |ui| {
+            ui.radio_value(kind, EngineKind::Reckless, "Reckless");
+        });
+        ui.radio_value(kind, EngineKind::Native, "Native (NNUE)").on_hover_text(
+            "Search, move generation and a small neural-network evaluation are \
+             written for this program; it is the strongest of the built-in engines.",
+        );
+        ui.radio_value(kind, EngineKind::Gigachess, "Gigachess").on_hover_text(
+            "The same search and neural-network evaluation as the native engine, running on the \
+             gigachess board and move generator.",
+        );
+        ui.radio_value(kind, EngineKind::Builtin, "Built-in (shakmaty)").on_hover_text(
+            "Search and evaluation are written for this program; the chess rules \
+             and move generation come from the shakmaty crate.",
+        );
+    });
 }
 
 impl Engines {
@@ -67,6 +97,7 @@ impl Engines {
             candidates,
             reckless: Mutex::new(None),
             table: Mutex::new((tt_mb, Arc::new(Tt::new(tt_mb)))),
+            native_table: Mutex::new((BoardKind::Own, 0, None)),
             new_game: AtomicBool::new(false),
         }
     }
@@ -90,12 +121,6 @@ impl Engines {
     ) -> (SearchResult, String, Option<String>) {
         let new_game = self.new_game.swap(false, Ordering::Relaxed);
         let wanted_mb = tt_mb_for(options.think, options.threads);
-        let mut table = self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if new_game || table.0 != wanted_mb {
-            *table = (wanted_mb, Arc::new(Tt::new(wanted_mb)));
-        }
-        let tt = Arc::clone(&table.1);
-        drop(table);
 
         let mut failure = None;
         if kind == EngineKind::Reckless && !self.candidates.is_empty() {
@@ -104,15 +129,56 @@ impl Engines {
                 Err(err) => failure = Some(err),
             }
         }
-        let mut engine = ChessEngine::with_options(options.think, tt, options.threads)
+        let note =
+            failure.map(|f| format!("Reckless was not available ({f}); used the built-in engine."));
+
+        if kind == EngineKind::Builtin {
+            let tt = {
+                let mut table =
+                    self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if new_game || table.0 != wanted_mb {
+                    *table = (wanted_mb, Arc::new(Tt::new(wanted_mb)));
+                }
+                Arc::clone(&table.1)
+            };
+            let mut engine = ChessEngine::with_options(options.think, tt, options.threads)
+                .with_multi_pv(options.lines);
+            if let Some(nodes) = options.nodes {
+                engine = engine.with_max_nodes(nodes);
+            }
+            let result = engine.search_with_progress(pos, stop, progress);
+            return (result, "Built-in engine".to_owned(), note);
+        }
+
+        // Native and Gigachess engines (the native one also steps in for Reckless). Their tables
+        // are not interchangeable: each board hashes positions with its own keys.
+        let (board, name) = if kind == EngineKind::Gigachess {
+            (BoardKind::Gigachess, "Gigachess engine")
+        } else {
+            (BoardKind::Own, "Native engine")
+        };
+        let tt = {
+            let mut table =
+                self.native_table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &table.2 {
+                Some(existing) if !new_game && table.0 == board && table.1 == wanted_mb => {
+                    Arc::clone(existing)
+                }
+                _ => {
+                    let fresh = Arc::new(NativeTt::new(wanted_mb));
+                    *table = (board, wanted_mb, Some(Arc::clone(&fresh)));
+                    fresh
+                }
+            }
+        };
+        let mut engine = NativeEngine::with_options(options.think, tt, options.threads)
+            .with_board(board)
             .with_multi_pv(options.lines);
         if let Some(nodes) = options.nodes {
             engine = engine.with_max_nodes(nodes);
         }
         let result = engine.search_with_progress(pos, stop, progress);
-        let note =
-            failure.map(|f| format!("Reckless was not available ({f}); used the built-in engine."));
-        (result, "Built-in engine".to_owned(), note)
+        (result, name.to_owned(), note)
     }
 
     fn search_reckless(
@@ -555,7 +621,7 @@ impl RustChessMoveApp {
     fn with_engines(engines: Engines) -> Self {
         let (tx, rx) = channel();
         let engine_kind =
-            if engines.candidates.is_empty() { EngineKind::Builtin } else { EngineKind::Reckless };
+            if engines.candidates.is_empty() { EngineKind::Native } else { EngineKind::Reckless };
 
         Self {
             board: Board::default(),
@@ -688,7 +754,7 @@ impl RustChessMoveApp {
         setup.turn = turn;
         setup.castling_rights = self.effective_castling_rights();
         setup.ep_square = self.ep_square;
-        Fen::try_from_setup(setup).map(|fen| fen.to_string()).unwrap_or_default()
+        Fen::try_from_setup(setup).map_or_default(|fen| fen.to_string())
     }
 
     /// Puts the position described by `text` (a FEN) on the board.
@@ -1104,7 +1170,7 @@ impl RustChessMoveApp {
                 Self::format_pv(&res.position, &other.pv)
             );
         }
-        let note = res.note.as_deref().map(|n| format!("\n{n}")).unwrap_or_default();
+        let note = res.note.as_deref().map_or_default(|n| format!("\n{n}"));
 
         // Either play the move on the board or only suggest it; in both cases highlight it.
         if self.auto_move {
@@ -1339,8 +1405,7 @@ impl RustChessMoveApp {
             return;
         };
         // Moves are generated for the color of the selected piece, whoever is on turn.
-        let legal_moves =
-            self.position_for(piece.color).map(|pos| pos.legal_moves()).unwrap_or_default();
+        let legal_moves = self.position_for(piece.color).map_or_default(|pos| pos.legal_moves());
         let dests: Bitboard = legal_moves
             .iter()
             .filter(|m| m.from() == Some(sel_sq))
@@ -1864,17 +1929,7 @@ impl RustChessMoveApp {
             ui.add_space(10.0);
 
             // Which engine calculates the moves
-            ui.horizontal(|ui| {
-                ui.label("Engine:");
-                ui.add_enabled_ui(reckless_available, |ui| {
-                    ui.radio_value(&mut draft.engine_kind, EngineKind::Reckless, "Reckless");
-                });
-                ui.radio_value(&mut draft.engine_kind, EngineKind::Builtin, "Built-in (shakmaty)")
-                    .on_hover_text(
-                        "Search and evaluation are written for this program; the chess rules \
-                         and move generation come from the shakmaty crate.",
-                    );
-            });
+            engine_choice(ui, &mut draft.engine_kind, reckless_available);
             if !reckless_available {
                 ui.label(
                     egui::RichText::new(
@@ -2442,9 +2497,9 @@ mod tests {
     fn test_board_scale_is_clamped() {
         let mut app = test_app();
         app.board_scale_pct = 1;
-        assert_eq!(app.board_scale(), f32::from(MIN_BOARD_SCALE_PCT) / 100.0);
+        assert!((app.board_scale() - f32::from(MIN_BOARD_SCALE_PCT) / 100.0).abs() < f32::EPSILON);
         app.board_scale_pct = 10_000;
-        assert_eq!(app.board_scale(), f32::from(MAX_BOARD_SCALE_PCT) / 100.0);
+        assert!((app.board_scale() - f32::from(MAX_BOARD_SCALE_PCT) / 100.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -2921,7 +2976,7 @@ mod tests {
 
         app.calculate_next_move(&egui::Context::default());
         let res = wait_for_result(&app, Duration::from_secs(15));
-        assert_eq!(res.engine_name, "Built-in engine");
+        assert_eq!(res.engine_name, "Native engine");
         assert!(res.note.is_some());
         assert!(res.result.best_move.is_some());
     }
@@ -3031,7 +3086,10 @@ mod tests {
             tbhits: None,
         };
         let external = RustChessMoveApp::describe_result(&result);
-        assert_eq!(external, "depth 9/12, eval +0.35, 2.0M nodes, 1.9M nps, hash 4%, thinking time 1.0s");
+        assert_eq!(
+            external,
+            "depth 9/12, eval +0.35, 2.0M nodes, 1.9M nps, hash 4%, thinking time 1.0s"
+        );
     }
 
     #[test]

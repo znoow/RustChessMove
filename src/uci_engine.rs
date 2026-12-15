@@ -1311,7 +1311,7 @@ mod tests {
         let mut per_position = String::new();
         for (pos, labels) in &labelled {
             let engine =
-                ChessEngine::with_options(Duration::from_secs(120), Arc::new(Tt::new(16)), 1)
+                ChessEngine::with_options(Duration::from_mins(2), Arc::new(Tt::new(16)), 1)
                     .with_max_nodes(nodes);
             let begin = Instant::now();
             let result = engine.search(pos, &AtomicBool::new(false));

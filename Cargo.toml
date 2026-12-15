@@ -2,13 +2,19 @@
 name = "RustChessMove"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
+license = "GPL-3.0-only"
 
 [dependencies]
-arrayvec = "0.7.8"
+arrayvec = "0.7.9"
+# Move generator and board of the Gigachess engine (MIT).
+gigachess = "0.5.1"
 # glow (OpenGL) backend instead of the new default wgpu: much smaller binary,
 # faster startup and works on old GPUs / VMs.
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
+    # System clipboard (arboard): without it the FEN "Copy" button and Ctrl+V only reach
+    # egui's in-process clipboard, not Windows.
+    "clipboard",
     "default_fonts",
     "glow",
     "wayland",
@@ -16,8 +22,8 @@ eframe = { version = "0.37", default-features = false, features = [
 ] }
 # Direct dependency only to enable the bundled monochrome emoji font, which
 # contains the chess glyphs (♚ ♛ ♜ ♝ ♞ ♟) and 🔄 used by the UI.
-egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
-shakmaty = "0.30.2"
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
+shakmaty = "0.30.3"
 
 [profile.release]
 opt-level = 3

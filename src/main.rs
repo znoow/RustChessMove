@@ -4,6 +4,8 @@
 
 mod app;
 mod engine;
+mod native;
+mod native_engine;
 mod uci_engine;
 
 use app::RustChessMoveApp;

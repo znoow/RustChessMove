@@ -3,6 +3,7 @@ rr = "run --release"
 tr = "test --profile ci"
 lint = "clippy --all-targets -- -D warnings"
 test-oracle = "test --profile ci uci_engine::tests::oracle_strength -- --ignored --nocapture --test-threads=1"
+match-native = "test --profile ci native_engine::tests::match_native -- --ignored --nocapture --test-threads=1"
 bench-engine = "test --profile ci engine::tests::bench_engine -- --ignored --nocapture --test-threads=1"
 
 [target.x86_64-pc-windows-msvc]

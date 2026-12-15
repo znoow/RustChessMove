@@ -2106,7 +2106,7 @@ impl SearchOptions {
 /// keeps responding even when the search uses every logical processor.
 #[cfg(windows)]
 #[allow(unsafe_code, reason = "FFI calls to Win32, see the SAFETY comment below")]
-fn lower_thread_priority() {
+pub fn lower_thread_priority() {
     use std::ffi::c_void;
 
     const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
@@ -2126,7 +2126,7 @@ fn lower_thread_priority() {
 }
 
 #[cfg(not(windows))]
-const fn lower_thread_priority() {}
+pub const fn lower_thread_priority() {}
 
 impl ChessEngine {
     /// Runs one search thread to completion; thread 0 tells the others to stop when it is done.
@@ -2282,7 +2282,7 @@ impl ChessEngine {
             depth: u32::try_from(outcome.completed_depth.max(0)).unwrap_or(0),
             nodes,
             elapsed: start.elapsed(),
-            pv: best.map(|line| line.pv).unwrap_or_default(),
+            pv: best.map_or_default(|line| line.pv),
             alternatives,
             stats: SearchStats::default(),
         }
@@ -2524,7 +2524,7 @@ mod tests {
     #[test]
     fn test_stop_flag_interrupts_search() {
         let pos = Chess::default();
-        let engine = ChessEngine::with_options(Duration::from_secs(60), Arc::new(Tt::new(16)), 2);
+        let engine = ChessEngine::with_options(Duration::from_mins(1), Arc::new(Tt::new(16)), 2);
         let stop = AtomicBool::new(true);
         let start = Instant::now();
         let result = engine.search(&pos, &stop);
@@ -2559,7 +2559,7 @@ mod tests {
         let (mut total_nodes, mut total_secs) = (0u64, 0f64);
         for fen in TEST_FENS {
             let engine = ChessEngine::with_options(
-                movetime.map_or(Duration::from_secs(600), Duration::from_millis),
+                movetime.map_or(Duration::from_mins(10), Duration::from_millis),
                 if shared { Arc::clone(&shared_tt) } else { Arc::new(Tt::new(bench_tt_mb)) },
                 bench_threads,
             )
