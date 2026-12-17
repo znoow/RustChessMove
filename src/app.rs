@@ -69,24 +69,37 @@ struct Engines {
     new_game: AtomicBool,
 }
 
-/// The radio buttons that choose the engine.
+/// The radio buttons that choose the engine. They wrap onto further rows when they do not fit
+/// in the width of the dialog (the long names would otherwise push the dialog wider than the
+/// lines drawn across it).
 fn engine_choice(ui: &mut egui::Ui, kind: &mut EngineKind, reckless_available: bool) {
-    ui.horizontal(|ui| {
+    const RECKLESS_TIP: &str = "Reckless is a separate program, it is not part of RustChessMove. \
+         Its executables (reckless*.exe on Windows) must be in the same folder as the program \
+         or in an \"engines\" folder next to it.";
+
+    ui.horizontal_wrapped(|ui| {
+        // Without this a long name would be broken inside its own button instead of moving
+        // the whole button to the next row.
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+
         ui.label("Engine:");
         ui.add_enabled_ui(reckless_available, |ui| {
-            ui.radio_value(kind, EngineKind::Reckless, "Reckless");
+            ui.radio_value(kind, EngineKind::Reckless, "Reckless (needs its executables)")
+                .on_hover_text(RECKLESS_TIP)
+                .on_disabled_hover_text(RECKLESS_TIP);
         });
-        ui.radio_value(kind, EngineKind::Native, "Native (NNUE)").on_hover_text(
-            "Search, move generation and a small neural-network evaluation are \
-             written for this program; it is the strongest of the built-in engines.",
-        );
+        ui.radio_value(kind, EngineKind::Native, "Efficiently Updatable Neural Network (NNUE)")
+            .on_hover_text(
+                "Search, move generation and a small neural-network evaluation are \
+                 written for this program; it is the strongest of the built-in engines.",
+            );
         ui.radio_value(kind, EngineKind::Gigachess, "Gigachess").on_hover_text(
-            "The same search and neural-network evaluation as the native engine, running on the \
+            "The same search and neural-network evaluation as the NNUE engine, running on the \
              gigachess board and move generator.",
         );
-        ui.radio_value(kind, EngineKind::Builtin, "Built-in (shakmaty)").on_hover_text(
-            "Search and evaluation are written for this program; the chess rules \
-             and move generation come from the shakmaty crate.",
+        ui.radio_value(kind, EngineKind::Builtin, "shakmaty").on_hover_text(
+            "Search and a classical hand-written evaluation (no neural network) are written \
+             for this program; the chess rules and move generation come from the shakmaty crate.",
         );
     });
 }
@@ -1933,7 +1946,7 @@ impl RustChessMoveApp {
             if !reckless_available {
                 ui.label(
                     egui::RichText::new(
-                        "Reckless not found next to the program: using the built-in engine.",
+                        "Reckless executables not found next to the program: the NNUE engine is used instead.",
                     )
                     .small(),
                 );
@@ -2414,6 +2427,38 @@ mod tests {
             let board = BASE_BOARD_SIZE * app.board_scale();
             let w = action_bar_width(&mut app, long);
             assert!(w <= board + 1.0, "zoom {pct} %: bar {w} px wider than board {board} px");
+        }
+    }
+
+    #[test]
+    fn test_engine_choice_wraps_inside_the_dialog_width() {
+        // The long engine names do not fit in one row of the dialog. They must move to the next
+        // row instead of pushing the dialog wider than the lines drawn across it.
+        for reckless_available in [true, false] {
+            let ctx = egui::Context::default();
+            let mut kind = EngineKind::Native;
+            let mut size = Vec2::ZERO;
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1200.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    ui.scope(|ui| {
+                        ui.set_width(SETTINGS_DIALOG_WIDTH);
+                        let origin = ui.cursor().min;
+                        engine_choice(ui, &mut kind, reckless_available);
+                        size = ui.min_rect().max - origin;
+                    });
+                });
+                output.textures_delta.clear();
+            }
+            assert!(
+                size.x <= SETTINGS_DIALOG_WIDTH + 0.5,
+                "the engine choice is {} px wide in a dialog of {SETTINGS_DIALOG_WIDTH} px",
+                size.x
+            );
+            assert!(size.y > 40.0, "the engine choice did not wrap: {} px high", size.y);
         }
     }
 
